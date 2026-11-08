@@ -245,13 +245,12 @@ impl Sampler {
         out
     }
 
-    /// Immutable per-process identity: command line, exe, cwd.
+    /// Cached per-process metadata: command line, exe, cwd.
     ///
-    /// Three syscalls per process per *lifetime*, not per tick. They cannot
-    /// change without the process being replaced (the exe can be deleted
-    /// underneath it, which this does not detect — FreeBSD has no `/proc/<pid>/exe`
+    /// The cache periodically refreshes these fields instead of reading them on
+    /// every tick. Executable deletion is not detected: FreeBSD has no `/proc/<pid>/exe`
     /// symlink whose target carries a ` (deleted)` suffix, so the `STALE_EXE`
-    /// flag stays clear here rather than being guessed at).
+    /// flag stays clear here rather than being guessed at.
     fn identity(&mut self, kp: &scan::RawProc, start_sec: i64, start_usec: i64) -> Stable {
         let key = (start_sec.max(0) as u64).saturating_mul(1_000_000) + start_usec.max(0) as u64;
         if let Some(hit) = self.cache.get(kp.pid, key) {

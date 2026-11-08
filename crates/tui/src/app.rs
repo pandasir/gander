@@ -1190,7 +1190,7 @@ impl App {
     /// htop's `u` opens a picker; cycling is the same information with no extra
     /// dialog and works fine for the handful of users a machine has.
     pub fn cycle_user_filter(&mut self) {
-        let mut uids: Vec<u32> = self.table.rows.iter().map(|r| r.uid).collect();
+        let mut uids: Vec<u32> = self.table.rows.iter().filter(|r| r.uid_known()).map(|r| r.uid).collect();
         uids.sort_unstable();
         uids.dedup();
 
@@ -1212,7 +1212,7 @@ impl App {
         self.status = Some(match self.user_filter {
             Some(uid) => {
                 let name = self.users.name(uid).to_string();
-                let count = self.table.rows.iter().filter(|r| r.uid == uid).count();
+                let count = self.table.rows.iter().filter(|r| r.uid_known() && r.uid == uid).count();
                 format!("showing user {name} ({count} processes)")
             }
             None => "showing all users".to_string(),
@@ -1972,7 +1972,7 @@ impl App {
         if widths.inspector > 0 && matches!(self.screen, Screen::ProcessList) {
             let mut users = std::mem::take(&mut self.users);
             let row = self.selected_row();
-            let user = row.map(|r| {
+            let user = row.filter(|r| r.uid_known()).map(|r| {
                 let uid = r.uid;
                 users.name(uid).to_string()
             });
@@ -2883,7 +2883,7 @@ pub fn render_field(
         Field::Pgrp => row.pgrp.to_string(),
         Field::Comm => row.display_command().to_string(),
         Field::State => (row.state as char).to_string(),
-        Field::User => users.name(row.uid).to_string(),
+        Field::User => if row.uid_known() { users.name(row.uid).to_string() } else { "-".to_string() },
         Field::Priority => row.priority.to_string(),
         Field::Nice => row.nice.to_string(),
         Field::PercentCpu => format::percent_human(row.percent_cpu).to_string(),
@@ -3799,6 +3799,19 @@ mod monitoring_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unknown_owner_is_not_displayed_or_filtered_as_root() {
+        let mut row = super::Row::default_for_test(1);
+        row.flags = row.flags.insert(gander_core::row::RowFlags::UNKNOWN_UID);
+        let mut users = gander_core::users::Users::new();
+        assert_eq!(super::render_field(&row, super::Field::User, &super::SystemSnapshot::default(), &mut users), "-");
+        let mut app = super::App::new(super::Config::default());
+        app.apply_sample(super::SystemSnapshot::default(), vec![row]);
+        app.cycle_user_filter();
+        assert!(app.user_filter.is_none());
+        app.open_user_picker();
+        assert!(matches!(app.screen, super::Screen::UserPicker { ref owners, .. } if owners.len() == 1));
+    }
     use super::*;
 
     #[test]

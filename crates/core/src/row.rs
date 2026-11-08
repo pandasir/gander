@@ -579,6 +579,7 @@ bitflags_like::flags! {
         const STALE_EXE = 1 << 2;
         const STALE_LIB = 1 << 3;
         const NEW = 1 << 4;
+        const UNKNOWN_UID = 1 << 5;
     }
 }
 
@@ -792,6 +793,11 @@ pub struct Row {
 }
 
 impl Row {
+    /// Whether the owner was actually observed; an unknown UID is not root.
+    pub fn uid_known(&self) -> bool {
+        !self.flags.contains(RowFlags::UNKNOWN_UID)
+    }
+
     /// Construct an unread production row; successful reads mark their fields.
     pub fn new(pid: Pid) -> Self {
         Row {

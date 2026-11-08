@@ -174,13 +174,15 @@ pub fn apply_stat(out: &mut Row, fields: &super::parse::StatFields, page_size: u
     super::parse::fill_row(out, fields, page_size);
 }
 
-/// Fetch (and cache) the immutable identity of one process.
+/// Fetch process metadata, reusing an unexpired cache entry when available.
 pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -> Stable {
     if let Some(hit) = cache.get(pid, starttime) {
         return hit.clone();
     }
 
-    let mut stable = Stable::default();
+    // Linux reserves all-ones as the invalid uid (-1). Keep it internal to
+    // the cache and expose an unknown flag rather than fabricating root.
+    let mut stable = Stable { uid: u32::MAX, ..Stable::default() };
 
     proc_path(root, pid, "status", |p| {
         if let Some(uid) = with_file(p, super::parse::parse_status_uid).flatten() {

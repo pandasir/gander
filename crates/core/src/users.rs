@@ -111,7 +111,7 @@ fn lookup(_uid: u32) -> Option<String> {
 /// Pids whose owner is `uid`, for the user filter.
 pub fn pids_of_user(rows: &[crate::row::Row], uid: u32) -> Vec<Pid> {
     rows.iter()
-        .filter(|r| r.uid == uid)
+        .filter(|r| r.uid_known() && r.uid == uid)
         .map(|r| r.pid)
         .collect()
 }

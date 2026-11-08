@@ -203,12 +203,9 @@ MUST re-read every tick :  /proc/<pid>/stat            (state, utime, stime, rss
                            /proc/<pid>/schedstat       (only if delay columns active)
                            /proc/<pid>/smaps_rollup    (only if PSS/EPSS active — expensive)
 
-CACHE until exit        :  /proc/<pid>/cmdline
-(keyed by                /proc/<pid>/comm
- (pid, starttime))     :  /proc/<pid>/exe  (+ readlink /proc/<pid>/exe)
-                           /proc/<pid>/cgroup
-                           /proc/<pid>/uid  ← from status/stat
-                           /proc/<pid>/environ  (lazy, only for `e` screen)
+CACHE with refresh      :  /proc/<pid>/cmdline, exe, cwd, cgroup and status uid
+(pid, starttime)           (refreshed after 20–29 seconds, on the next sample)
+READ on demand          :  /proc/<pid>/environ  (only for the `e` screen)
 ```
 
 htop re-reads the cached set every tick. Not doing so is a bigger win than any
@@ -218,7 +215,10 @@ Cache invariants:
 
 - Key `(pid, starttime)`. `starttime` comes from field 22 of `/proc/<pid>/stat`.
   PID reuse then looks like a cache miss, which is correct.
-- Evict entries whose `(pid, starttime)` was not seen this tick.
+- Evict entries whose process `(pid, starttime)` was not seen this tick; thread
+  rows inherit the leader's current metadata and do not create cache entries.
+- Retry failed identity reads when the cache entry expires; unknown Linux owners
+  display as `-` and JSON exposes `uid_known` alongside the numeric `uid`.
 - Bound the cache (e.g. drop everything if it exceeds ~4× current process count).
 
 ### 3.3 Parallel enumeration
@@ -290,6 +290,9 @@ percent = d_cpu as f64 * 100.0 * cores / d_total as f64;
 
 - Guard against `d_total == 0` (sub-tick refresh) and against counter wraparound
   (process replaced → `starttime` changed → treat as new, report 0).
+- On Linux, retain thread counters separately from process counters; a new or
+  reused thread, a counter reset, or re-enabling thread sampling starts a zero
+  baseline instead of treating lifetime ticks as an interval.
 - Divide by `nproc` only if the user chooses "normalized CPU%" (htop has this as
   a separate `PERCENT_NORM_CPU` column).
 - The aggregate tick delta covers every sampled core, so ordinary task CPU%
@@ -544,6 +547,10 @@ reshuffle storage either.
 | Input event | `update(&mut App, Event)` → may set `dirty`, may request recalc |
 | Frame | `if dirty { terminal.draw(view) }` |
 
+New samples, input and resize mark the frame dirty. Visible clock/date meters
+also request a periodic update; an idle input poll alone does not redraw. Tree
+prefixes and table-wide bar maxima are rebuilt with the view, not each frame.
+
 Non-blocking sampling:
 
 ```rust
@@ -678,12 +685,12 @@ syscall-bound and the kernel serialises part of it.
 | warm cache, 405 procs, 20 scans | 9 397 | 1.16 |
 
 Each process needs `stat`, `status`, `cmdline`, `cgroup` and `exe` on first sight,
-then only `stat` afterwards: a 71 % reduction in syscalls. That matches the plan
-in § 3.2 and is a design win, not a language win.
+then only `stat` on most subsequent passes; mutable metadata is refreshed at a
+staggered 20–29 second interval, so some passes perform additional reads.
 
-Not measured yet: render cost, memory footprint, and behaviour at 10 000+
-processes. Those need a host with more processes than a container can usefully
-simulate.
+`cargo bench -p gander-tui --bench render` measures a synthetic 10,000-row tree;
+`cargo bench -p gander-core --bench metadata` measures fixture and live sampling
+allocations. Synthetic rendering does not include view rebuilds or terminal I/O.
 
 ### 9.4 Realistic targets
 

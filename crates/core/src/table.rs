@@ -10,13 +10,18 @@ use crate::system::SystemSnapshot;
 use crate::tree;
 use crate::Pid;
 
-/// Data that never changes for a live process, keyed by `(pid, starttime)`.
+/// Process metadata cached by `(pid, starttime)` with bounded freshness.
 ///
 /// Caching it is the single largest syscall reduction available;
 /// `docs/DESIGN.md` §3.2.
 #[derive(Default)]
 pub struct Cache {
-    hits: HashMap<(Pid, u64), Stable>,
+    hits: HashMap<(Pid, u64), CachedStable>,
+}
+
+struct CachedStable {
+    value: Stable,
+    refreshed: std::time::Instant,
 }
 
 /// The cached identity of one process.
@@ -27,9 +32,7 @@ pub struct Stable {
     pub exe: Option<Box<str>>,
     /// The process's working directory.
     ///
-    /// Cached alongside `exe` rather than read per sample: it costs a `readlink`
-    /// per process, and it is display-only — nothing sorts or filters on it by
-    /// default. The cost is one syscall per process per *lifetime*, not per tick.
+    /// Refreshed alongside `exe` rather than read on every sample.
     pub cwd: Option<Box<str>>,
     /// Login session id.
     ///
@@ -62,9 +65,8 @@ pub struct Stable {
     /// mtimes would need the path to still exist, which is exactly what deleting
     /// it removes.
     ///
-    /// Cached with the identity because the flag cannot change without the
-    /// process's exe being replaced, and re-reading the link per frame would be
-    /// thousands of syscalls a second for a value that almost never changes.
+    /// Refreshed with the executable link because deletion can happen while the
+    /// process continues running.
     pub exe_deleted: bool,
     /// The cgroup *path*, not the raw `/proc/<pid>/cgroup` line.
     pub cgroup: Option<Box<str>>,
@@ -86,19 +88,23 @@ impl Cache {
     }
 
     pub fn get(&self, pid: Pid, starttime: u64) -> Option<&Stable> {
-        self.hits.get(&(pid, starttime))
+        self.get_at(pid, starttime, std::time::Instant::now())
+    }
+
+    fn get_at(&self, pid: Pid, starttime: u64, now: std::time::Instant) -> Option<&Stable> {
+        let entry = self.hits.get(&(pid, starttime))?;
+        // Spread refreshes over ten seconds, while always staying below 30s.
+        let ttl = std::time::Duration::from_secs(20 + u64::from(pid % 10));
+        (now.saturating_duration_since(entry.refreshed) < ttl).then_some(&entry.value)
     }
 
     pub fn insert(&mut self, pid: Pid, starttime: u64, stable: Stable) {
-        self.hits.insert((pid, starttime), stable);
+        self.hits.insert((pid, starttime), CachedStable { value: stable, refreshed: std::time::Instant::now() });
     }
 
     /// Forget entries whose process is gone. Called once per tick with the set
     /// of live `(pid, starttime)` keys.
     pub fn retain_live(&mut self, live: &[(Pid, u64)]) {
-        if self.hits.len() <= live.len() {
-            return;
-        }
         let keep: std::collections::HashSet<_> = live.iter().copied().collect();
         self.hits.retain(|k, _| keep.contains(k));
     }
@@ -199,7 +205,7 @@ fn compare_by(rows: &[Row], field: crate::row::Field, a: usize, b: usize) -> std
         F::Ppid => rows[a].ppid.cmp(&rows[b].ppid),
         F::Pgrp => rows[a].pgrp.cmp(&rows[b].pgrp),
         F::Comm => rows[a].comm.cmp(&rows[b].comm),
-        F::User => rows[a].uid.cmp(&rows[b].uid),
+        F::User => rows[a].uid_known().cmp(&rows[b].uid_known()).then_with(|| rows[a].uid.cmp(&rows[b].uid)),
         F::Priority => rows[a].priority.cmp(&rows[b].priority),
         F::Nice => rows[a].nice.cmp(&rows[b].nice),
         F::PercentCpu | F::PercentNormCpu => rows[a].percent_cpu.total_cmp(&rows[b].percent_cpu),
@@ -413,7 +419,7 @@ impl Visibility {
             }
         }
         if let Some(uid) = self.uid {
-            if row.uid != uid {
+            if !row.uid_known() || row.uid != uid {
                 return false;
             }
         }
@@ -618,6 +624,58 @@ mod cpu_derivation_tests {
     #[test]
     fn large_tick_deltas_do_not_overflow_during_scaling() {
         assert_eq!(cpu_percent(u64::MAX / 2, u64::MAX, 2), 100.0);
+    }
+}
+
+#[cfg(test)]
+mod cache_freshness_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn expiry_and_incarnation_are_checked() {
+        let mut cache = Cache::new();
+        cache.insert(10, 100, Stable::default());
+        let then = Instant::now();
+        assert!(cache.get_at(10, 100, then).is_some());
+        assert!(cache.get_at(10, 101, then).is_none());
+        assert!(cache.get_at(10, 100, then + Duration::from_secs(30)).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_retries_failed_reads_and_replaces_mutable_values() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("gander-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("17")).unwrap();
+        std::fs::write(root.join("17/cmdline"), b"old-command\0").unwrap();
+        std::fs::write(root.join("17/cgroup"), "0::/old\n").unwrap();
+        symlink("/old/path", root.join("17/exe")).unwrap();
+        symlink("/old/directory", root.join("17/cwd")).unwrap();
+        let mut cache = Cache::new();
+        let first = crate::linux::scan::read_identity(&root, 17, 10, &mut cache);
+        assert_eq!(first.uid, u32::MAX);
+        assert_eq!(first.cmdline.as_deref(), Some("old-command"));
+        assert!(!first.exe_deleted);
+        std::fs::write(root.join("17/status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+        std::fs::write(root.join("17/cmdline"), b"new-command\0").unwrap();
+        std::fs::write(root.join("17/cgroup"), "0::/docker/abc123\n").unwrap();
+        std::fs::remove_file(root.join("17/exe")).unwrap();
+        std::fs::remove_file(root.join("17/cwd")).unwrap();
+        symlink("/new/path (deleted)", root.join("17/exe")).unwrap();
+        symlink("/new/directory", root.join("17/cwd")).unwrap();
+        cache.hits.get_mut(&(17, 10)).unwrap().refreshed -= Duration::from_secs(30);
+        let refreshed = crate::linux::scan::read_identity(&root, 17, 10, &mut cache);
+        assert_eq!(refreshed.uid, 1000);
+        assert_eq!(refreshed.cmdline.as_deref(), Some("new-command"));
+        assert_eq!(refreshed.cwd.as_deref(), Some("/new/directory"));
+        assert_eq!(refreshed.exe.as_deref(), Some("/new/path"));
+        assert!(refreshed.exe_deleted);
+        assert_eq!(refreshed.cgroup.as_deref(), Some("/docker/abc123"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(refreshed.container.as_deref(), Some("abc123"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

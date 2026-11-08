@@ -124,8 +124,9 @@ fn thread_rows_carry_their_own_cpu_and_inherit_their_process_identity() {
         thread.flags.contains(gander_core::row::RowFlags::USERLAND_THREAD),
         "threads must be flagged so `H` can filter them"
     );
-    // A thread's identity text is its process's, not empty.
-    assert_eq!(thread.comm.as_str(), thread.comm.as_str());
+    assert_eq!(thread.cmdline, leader.cmdline, "command comes from the process");
+    assert_eq!(thread.exe, leader.exe, "executable comes from the process");
+    assert_eq!(thread.cwd, leader.cwd, "working directory comes from the process");
 }
 
 #[test]

@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "ratatui front end for gander."
 
+[[bench]]
+name = "render"
+harness = false
+
 [dependencies]
 gander-core.workspace = true
 gander-config.workspace = true

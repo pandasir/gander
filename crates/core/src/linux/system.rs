@@ -36,6 +36,7 @@ pub struct Sampler {
     prev_cpu: Vec<CpuTimes>,
     /// Minimum per-process state needed for the next tick's delta.
     prev_rows: HashMap<Pid, PrevRow>,
+    /// Thread counters must survive the process pass independently.
     prev_threads: HashMap<Pid, PrevRow>,
     /// Previous host counters, for the network/disk throughput meters.
     ///
@@ -201,7 +202,7 @@ impl Sampler {
         let pids = scan::list_pids(&self.root).unwrap_or_default();
         let mut rows = self.read_rows(&pids, &cpu_delta, uptime, mem.total);
         if self.show_threads {
-            let threads = self.read_threads(&pids, &cpu_delta, mem.total);
+            let threads = self.read_threads(&pids, &cpu_delta, mem.total, &rows);
             rows.extend(threads);
         }
 
@@ -209,6 +210,7 @@ impl Sampler {
         self.cache.retain_live(
             &rows
                 .iter()
+                .filter(|r| !r.is_thread)
                 .map(|r| (r.pid, r.starttime))
                 .collect::<Vec<_>>(),
         );
@@ -243,11 +245,12 @@ impl Sampler {
     /// row, and duplicating it would make the tree show every process twice.
     /// Threads inherit the process's uid, command line and cgroup, so only the
     /// thread's own `stat` (and therefore its CPU%) is read here.
-    fn read_threads(&mut self, pids: &[Pid], cpu_delta: &[CpuTimes], mem_total: u64) -> Vec<Row> {
+    fn read_threads(&mut self, pids: &[Pid], cpu_delta: &[CpuTimes], mem_total: u64, leaders: &[Row]) -> Vec<Row> {
         let root = self.root.clone();
         let page_size = self.page_size;
         let total_delta = cpu_delta.first().map(|d| d.total()).unwrap_or(0);
         let cpu_count = cpu_delta.len().saturating_sub(1);
+        let leaders: HashMap<Pid, &Row> = leaders.iter().map(|row| (row.pid, row)).collect();
 
         // Collect (pid, tid) pairs first so the parallel part only reads files.
         let mut pairs: Vec<(Pid, Pid)> = Vec::new();
@@ -281,6 +284,7 @@ impl Sampler {
         let mut out = Vec::with_capacity(stats.len());
         let mut next_threads = HashMap::with_capacity(stats.len());
         for (pid, tid, comm, fields) in stats {
+            let Some(leader) = leaders.get(&pid) else { continue };
             let starttime = fields.starttime;
             let mut row = Row::new(tid);
             row.availability = MetricAvailability::all(Availability::Available);
@@ -300,7 +304,7 @@ impl Sampler {
                 .get(&tid)
                 .copied()
                 .filter(|p| p.starttime == starttime && p.proc_ticks <= fields.cpu_ticks());
-            let prev_thread_ticks = previous.map_or(0, |p| p.proc_ticks);
+            let delta = previous.map_or(0, |p| fields.cpu_ticks() - p.proc_ticks);
             next_threads.insert(
                 tid,
                 PrevRow {
@@ -311,7 +315,6 @@ impl Sampler {
 
             scan::apply_stat(&mut row, &fields, page_size);
 
-            let delta = fields.cpu_ticks().saturating_sub(prev_thread_ticks);
             row.percent_cpu = cpu_percent(delta, total_delta, cpu_count);
             if previous.is_none() || total_delta == 0 {
                 row.percent_cpu = 0.0;
@@ -324,22 +327,23 @@ impl Sampler {
                     .set(Metric::Memory, Availability::ReadError);
             }
 
-            // Identity is the process's, and already cached under the leader's pid.
-            let stable = scan::read_identity(&self.root, pid, starttime, &mut self.cache);
-            row.uid = stable.uid;
-            row.cmdline = stable.cmdline.clone();
-            row.exe = stable.exe.clone();
-            row.cwd = stable.cwd.clone();
-            row.cgroup = stable.cgroup.clone();
+            // Identity belongs to the leader, whose start time can differ from
+            // the thread's and whose metadata was already read this sample.
+            row.uid = leader.uid;
+            row.cmdline = leader.cmdline.clone();
+            row.exe = leader.exe.clone();
+            row.cwd = leader.cwd.clone();
+            row.cgroup = leader.cgroup.clone();
             #[cfg(target_os = "linux")]
             {
-                row.container = stable.container.clone();
-                row.container_runtime = stable.container_runtime.clone();
+                row.container = leader.container.clone();
+                row.container_runtime = leader.container_runtime.clone();
             }
             row.flags = row
                 .flags
                 .insert(RowFlags::USERLAND_THREAD)
-                .set(RowFlags::STALE_EXE, stable.exe_deleted);
+                .set(RowFlags::UNKNOWN_UID, !leader.uid_known())
+                .set(RowFlags::STALE_EXE, leader.flags.contains(RowFlags::STALE_EXE));
             row.nlwp = 1;
 
             out.push(row);
@@ -464,9 +468,10 @@ impl Sampler {
             }
 
             let stable = scan::read_identity(&self.root, pid, starttime, &mut self.cache);
-            row.uid = stable.uid;
+            row.uid = if stable.uid == u32::MAX { 0 } else { stable.uid };
             row.flags = row
                 .flags
+                .set(RowFlags::UNKNOWN_UID, stable.uid == u32::MAX)
                 .set(RowFlags::KERNEL_THREAD, stable.is_kernel_thread);
             row.cmdline = stable.cmdline;
             row.exe = stable.exe;
@@ -570,6 +575,9 @@ impl crate::PlatformSampler for Sampler {
 
     fn set_scan_options(&mut self, opts: crate::ScanOptions) {
         self.show_threads = opts.threads;
+        if !opts.threads {
+            self.prev_threads.clear();
+        }
         self.read_smaps = opts.smaps;
         self.read_gpu = opts.gpu;
         #[cfg(target_os = "linux")]

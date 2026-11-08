@@ -10,7 +10,7 @@ impl App {
     }
 
     pub(super) fn open_user_picker(&mut self) -> Reaction {
-        let mut ids: Vec<_> = self.table.rows.iter().map(|row| row.uid).collect();
+        let mut ids: Vec<_> = self.table.rows.iter().filter(|row| row.uid_known()).map(|row| row.uid).collect();
         ids.sort_unstable();
         ids.dedup();
         let mut owners = vec![(None, "All users".to_string())];

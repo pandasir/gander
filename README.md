@@ -44,6 +44,8 @@ rows on CPU, not 65. `F2` → Header picks `LeftCPUs8` and friends explicitly.
 
 Sampling runs in the background while the renderer reads a snapshot. For scripts,
 `--json`, `-n`, `--sort`, `--filter` and `--limit` work without the TUI.
+JSON records include `uid_known`: when it is `false`, the numeric `uid` is a
+placeholder because the process owner could not be read.
 
 On Linux there is more to read: PSS/EPSS, PSI, zram/zswap, GPU, delay accounting
 and container identity are available as optional columns or meters. Each backend

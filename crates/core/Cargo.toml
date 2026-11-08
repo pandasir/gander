@@ -23,3 +23,7 @@ libc.workspace = true
 [[bench]]
 name = "scan"
 harness = false
+
+[[bench]]
+name = "metadata"
+harness = false
