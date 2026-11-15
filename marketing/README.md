@@ -59,3 +59,4 @@ maintainer 以「用户面不够广」为由拒绝——现在 5 个 stars 去�
 ## 度量记录
 
 （每周追加一行：日期 · stars · 14 天 views/uniques · Release 下载 · crates.io 下载 · 备注）
+2026-11-08 · 5 · 77/8 · 137 · 48 · clones 277/98 uniques；referrer：github.com 30 views/5 uniques、search.brave.com 1/1
