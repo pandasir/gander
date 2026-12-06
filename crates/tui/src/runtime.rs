@@ -106,7 +106,8 @@ mod platform {
 
         // Prime the first sample synchronously so the very first frame has data.
         sampler.set_scan_options(app.scan_options());
-        let (snapshot, rows) = sampler.sample();
+        let mut rows = Vec::with_capacity(256);
+        let snapshot = gander_core::PlatformSampler::sample_into(&mut sampler, &mut rows);
         app.apply_sample(snapshot, rows);
 
         let options = Arc::new(AtomicU64::new(encode_options(app.scan_options())));
@@ -177,6 +178,7 @@ mod platform {
             smaps: bits & 2 != 0,
             gpu: bits & 4 != 0,
             delayacct: bits & 8 != 0,
+            scope_to_visible: bits & 16 != 0,
         }
     }
 

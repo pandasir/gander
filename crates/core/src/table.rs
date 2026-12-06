@@ -4,6 +4,7 @@
 //! only `Vec<usize>`, never the `Row` storage. See `docs/DESIGN.md` §6.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::row::{Row, RowFlags};
 use crate::system::SystemSnapshot;
@@ -28,12 +29,14 @@ struct CachedStable {
 #[derive(Clone, Default, Debug)]
 pub struct Stable {
     pub uid: u32,
-    pub cmdline: Option<Box<str>>,
-    pub exe: Option<Box<str>>,
+    pub cmdline: Option<Arc<str>>,
+    pub exe: Option<Arc<str>>,
     /// The process's working directory.
     ///
-    /// Refreshed alongside `exe` rather than read on every sample.
-    pub cwd: Option<Box<str>>,
+    /// Cached alongside `exe` rather than read per sample: it costs a `readlink`
+    /// per process, and it is display-only — nothing sorts or filters on it by
+    /// default. The cost is one syscall per process per *lifetime*, not per tick.
+    pub cwd: Option<Arc<str>>,
     /// Login session id.
     ///
     /// Cached because it needs a syscall of its own (`getsid`) on macOS, where
@@ -69,16 +72,16 @@ pub struct Stable {
     /// process continues running.
     pub exe_deleted: bool,
     /// The cgroup *path*, not the raw `/proc/<pid>/cgroup` line.
-    pub cgroup: Option<Box<str>>,
+    pub cgroup: Option<Arc<str>>,
     /// The container's id, and the runtime that owns it.
     ///
     /// Cached here rather than recomputed per frame: classification is a few
     /// `find`s over a path, which is cheap once per process and wasteful
     /// thousands of times per second.
     #[cfg(target_os = "linux")]
-    pub container: Option<Box<str>>,
+    pub container: Option<Arc<str>>,
     #[cfg(target_os = "linux")]
-    pub container_runtime: Option<Box<str>>,
+    pub container_runtime: Option<Arc<str>>,
     pub is_kernel_thread: bool,
 }
 
@@ -121,6 +124,26 @@ impl Cache {
     pub fn is_empty(&self) -> bool {
         self.hits.is_empty()
     }
+}
+
+/// Derive per-process CPU percentage from tick deltas over a sampling period.
+#[inline]
+pub fn derive_cpu_percent(delta_ticks: u64, period_ticks: u64, cpu_count: usize) -> f32 {
+    if period_ticks == 0 || delta_ticks == 0 {
+        return 0.0;
+    }
+    let raw = (delta_ticks as f64 / period_ticks as f64) * 100.0;
+    let cap = (cpu_count.max(1) as f64) * 100.0;
+    raw.clamp(0.0, cap) as f32
+}
+
+/// Derive per-process memory percentage from resident bytes and total host memory.
+#[inline]
+pub fn derive_mem_percent(res_bytes: u64, total_mem_bytes: u64) -> f32 {
+    if total_mem_bytes == 0 || res_bytes == 0 {
+        return 0.0;
+    }
+    ((res_bytes as f64 / total_mem_bytes as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
 /// Sort direction.
@@ -926,5 +949,26 @@ mod visibility_tests {
             ..Visibility::default()
         };
         assert!(!hidden.allows(&thread));
+    }
+
+    #[test]
+    fn cache_retain_live_evicts_exited_processes() {
+        let mut cache = Cache::new();
+        cache.insert(1, 100, Stable::default());
+        cache.insert(2, 200, Stable::default());
+        cache.retain_live(&[(1, 100)]);
+        assert!(cache.get(1, 100).is_some());
+        assert!(cache.get(2, 200).is_none());
+    }
+
+    #[test]
+    fn derive_cpu_and_mem_percentages_handle_bounds() {
+        assert_eq!(derive_cpu_percent(0, 100, 4), 0.0);
+        assert_eq!(derive_cpu_percent(50, 0, 4), 0.0);
+        assert!((derive_cpu_percent(50, 100, 4) - 50.0).abs() < 0.01);
+        assert!((derive_cpu_percent(500, 100, 2) - 200.0).abs() < 0.01);
+        assert_eq!(derive_mem_percent(0, 1024), 0.0);
+        assert_eq!(derive_mem_percent(512, 0), 0.0);
+        assert!((derive_mem_percent(512, 1024) - 50.0).abs() < 0.01);
     }
 }

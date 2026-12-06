@@ -49,6 +49,14 @@ pub trait PlatformSampler: Default {
     /// Take one sample: host counters plus one row per process.
     fn sample(&mut self) -> (system::SystemSnapshot, Vec<row::Row>);
 
+    /// Take one sample into a caller-provided buffer, reusing its capacity.
+    fn sample_into(&mut self, out: &mut Vec<row::Row>) -> system::SystemSnapshot {
+        out.clear();
+        let (snap, mut rows) = self.sample();
+        out.append(&mut rows);
+        snap
+    }
+
     /// Number of cached per-process identity records, for tests and diagnostics.
     fn cache_len(&self) -> usize;
 
@@ -65,6 +73,9 @@ pub trait PlatformSampler: Default {
     fn supports_threads() -> bool {
         false
     }
+
+    /// Hint the sampler with the currently visible PIDs for on-demand expensive metrics.
+    fn set_visible_pids(&mut self, _pids: &[Pid]) {}
 }
 
 /// What the front end is currently showing, and therefore what the sampler has to
@@ -94,6 +105,8 @@ pub struct ScanOptions {
     pub gpu: bool,
     /// Read per-task delay counters over `TASKSTATS` generic netlink.
     pub delayacct: bool,
+    /// When true, expensive metrics may be scoped to visible PIDs if sorting allows.
+    pub scope_to_visible: bool,
 }
 
 impl ScanOptions {
@@ -105,6 +118,7 @@ impl ScanOptions {
             smaps: false,
             gpu: false,
             delayacct: false,
+            scope_to_visible: false,
         }
     }
 
@@ -204,4 +218,21 @@ pub mod capability {
     /// host-wide byte counter that avoids IOKit, and the design forbids a vendor
     /// SDK. The `DiskIO` meter says so there instead of drawing a permanent zero.
     pub const HOST_DISK_IO: bool = cfg!(any(target_os = "linux", target_os = "freebsd"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_into_reuses_buffer_capacity() {
+        let mut sampler = Sampler::default();
+        let mut rows = Vec::with_capacity(1024);
+        let initial_cap = rows.capacity();
+        let _ = sampler.sample_into(&mut rows);
+        assert!(rows.capacity() >= initial_cap);
+        let cap_after_first = rows.capacity();
+        let _ = sampler.sample_into(&mut rows);
+        assert_eq!(rows.capacity(), cap_after_first);
+    }
 }

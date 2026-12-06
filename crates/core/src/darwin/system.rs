@@ -1,6 +1,7 @@
 //! The macOS sampler.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::darwin::{parse, scan, units, DarwinPlatform};
@@ -587,8 +588,8 @@ impl Sampler {
         }
 
         let mut stable = Stable {
-            exe: scan::exe_path(pid).map(String::into_boxed_str),
-            cwd: scan::cwd_path(pid).map(String::into_boxed_str),
+            exe: scan::exe_path(pid).map(Arc::from),
+            cwd: scan::cwd_path(pid).map(Arc::from),
             ..Stable::default()
         };
         // `proc_bsdinfo` has no session id, and the `kinfo_proc` field that does
@@ -609,7 +610,7 @@ impl Sampler {
         stable.cmdline = scan::procargs2(pid)
             .and_then(|raw| parse::parse_procargs2(&raw))
             .filter(|s| !s.is_empty())
-            .map(String::into_boxed_str);
+            .map(Arc::from);
         stable.is_kernel_thread = stable.cmdline.is_none() && stable.exe.is_none();
 
         self.cache.insert(pid, key, stable.clone());

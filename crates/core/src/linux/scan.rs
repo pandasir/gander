@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::linux::parse::GpuUsage;
 use crate::row::Row;
@@ -194,7 +195,7 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
     proc_path(root, pid, "cmdline", |p| {
         cmdline = with_file(p, join_argv).filter(|s| !s.is_empty());
     });
-    stable.cmdline = cmdline.map(String::into_boxed_str);
+    stable.cmdline = cmdline.map(Arc::from);
 
     let mut exe = None;
     let mut exe_deleted = false;
@@ -207,7 +208,7 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
             // exist, which is precisely what deleting it removes.
             exe_deleted = text.ends_with(" (deleted)");
             let path = text.strip_suffix(" (deleted)").unwrap_or(&text);
-            exe = Some(path.to_string().into_boxed_str());
+            exe = Some(Arc::from(path));
         }
     });
     stable.exe = exe;
@@ -218,7 +219,7 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
     // failure is another user's process and yields `None`, which renders `-`.
     proc_path(root, pid, "cwd", |p| {
         if let Ok(target) = fs::read_link(std::ffi::OsStr::from_bytes(p)) {
-            stable.cwd = Some(target.to_string_lossy().into_owned().into_boxed_str());
+            stable.cwd = Some(Arc::from(target.to_string_lossy().as_ref()));
         }
     });
 
@@ -235,11 +236,11 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
         if let Some(entries) = with_file(p, super::fsops::parse_cgroup) {
             // The path, not the raw line: `12:cpuset:/docker/abc` carries the
             // hierarchy id and controller list, which no column wants.
-            cgroup = super::fsops::preferred_path(&entries).map(|s| s.to_string().into_boxed_str());
+            cgroup = super::fsops::preferred_path(&entries).map(Arc::from);
             #[cfg(target_os = "linux")]
             if let Some(c) = super::fsops::container_from_cgroup(&entries) {
-                container = Some(c.id.into_boxed_str());
-                container_runtime = Some(c.runtime.to_string().into_boxed_str());
+                container = Some(Arc::from(c.id));
+                container_runtime = Some(Arc::from(c.runtime));
             }
         }
     });
