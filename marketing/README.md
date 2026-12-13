@@ -60,3 +60,4 @@ maintainer 以「用户面不够广」为由拒绝——现在 5 个 stars 去�
 
 （每周追加一行：日期 · stars · 14 天 views/uniques · Release 下载 · crates.io 下载 · 备注）
 2026-11-08 · 5 · 77/8 · 137 · 48 · clones 277/98 uniques；referrer：github.com 30 views/5 uniques、search.brave.com 1/1
+2026-12-13 · 6 · 20/4 · 139 · 54 · clones 80/64 uniques（截至 12-11）；GSC 28d 435 impressions/1 click（CTR 0.2%，均位 7.6）；sitemap 自 10-25 起无法抓取，Google 仅知 7 页/收录 6 页
