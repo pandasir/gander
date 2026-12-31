@@ -1,9 +1,5 @@
 //! Field identifiers and their presentation metadata.
 
-use std::sync::Arc;
-
-use crate::Pid;
-
 /// A displayable per-process column.
 ///
 /// Variants mirror htop's `RowField.h` / `<platform>/ProcessField.h` semantics.
@@ -558,5 +554,3 @@ pub const DEFAULT_COLUMNS: &[Field] = &[
     Field::Time,
     Field::Comm,
 ];
-
-

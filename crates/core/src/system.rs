@@ -55,6 +55,32 @@ impl CpuTimes {
     }
 }
 
+/// Compare consecutive readings of one thread, keyed by its owner and native ID.
+/// The previous sample holds (owner start time, cumulative CPU time). Both CPU
+/// counters and the wall interval use nanoseconds on macOS, microseconds on FreeBSD.
+#[cfg(any(test, target_os = "macos", target_os = "freebsd"))]
+pub(crate) fn set_thread_cpu(
+    row: &mut crate::row::Row,
+    previous: Option<(u64, u64)>,
+    cpu_time: u64,
+    wall_interval: f64,
+    cpu_count: usize,
+) {
+    use crate::metrics::{Availability, Metric};
+
+    let delta = previous
+        .filter(|&(start, _)| start == row.starttime && wall_interval > 0.0)
+        .and_then(|(_, previous_time)| cpu_time.checked_sub(previous_time));
+    if let Some(delta) = delta {
+        let percent = delta as f64 / wall_interval * 100.0;
+        row.percent_cpu = (percent as f32).min(cpu_count as f32 * 100.0);
+        row.availability.set(Metric::Cpu, Availability::Available);
+    } else {
+        row.percent_cpu = 0.0;
+        row.availability.set(Metric::Cpu, Availability::WarmingUp);
+    }
+}
+
 /// One named class of memory, as htop models it.
 ///
 /// `counts_as_used` adds it to the "used" figure; `counts_as_cache` marks it as
@@ -835,6 +861,100 @@ impl SystemSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_cpu_requires_matching_monotonic_intervals_in_both_time_units() {
+        use crate::metrics::{
+            Availability::{Available, WarmingUp},
+            Metric,
+        };
+
+        for second in [1_000_000_u64, 1_000_000_000] {
+            let mut row = crate::row::Row::new(42);
+            row.is_thread = true;
+            let mut previous = None;
+            for (start, quarters, seconds, status, percent) in [
+                (10, 8, 1, WarmingUp, 0.0),
+                (10, 9, 1, Available, 25.0),
+                (10, 9, 1, Available, 0.0),
+                (11, 12, 1, WarmingUp, 0.0), // owner replaced
+                (11, 13, 1, Available, 25.0),
+                (11, 1, 1, WarmingUp, 0.0), // counter reset
+                (11, 2, 1, Available, 25.0),
+                (11, 3, 0, WarmingUp, 0.0), // no elapsed time
+                (11, 4, 1, Available, 25.0),
+            ] {
+                row.starttime = start;
+                let cpu_time = quarters * second / 4;
+                set_thread_cpu(&mut row, previous, cpu_time, (seconds * second) as f64, 4);
+                assert_eq!(row.availability.get(Metric::Cpu), status);
+                assert_eq!(row.percent_cpu, percent);
+                previous = Some((start, cpu_time));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    #[test]
+    fn thread_cpu_warms_up_after_process_only_samples() {
+        use crate::metrics::{Availability, Metric};
+        use crate::{PlatformSampler, Sampler, ScanOptions};
+
+        std::thread::scope(|scope| {
+            // Keep a worker alive across all five scans, even in a serial test run.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _ = wait.recv();
+            });
+            let mut sampler = Sampler::default();
+            let pid = std::process::id();
+            let mut sample = |threads| {
+                sampler.set_scan_options(ScanOptions::none().with_threads(threads));
+                sampler
+                    .sample()
+                    .1
+                    .into_iter()
+                    .filter(|row| row.pid == pid)
+                    .collect::<Vec<_>>()
+            };
+
+            let initial = sample(true);
+            for _ in 0..2 {
+                let rows = sample(false);
+                assert_eq!(rows.len(), 1);
+                assert!(!rows[0].is_thread);
+                assert_eq!(
+                    rows[0].availability.get(Metric::Cpu),
+                    Availability::Available
+                );
+            }
+            let resumed = sample(true);
+            let measured = sample(true);
+            drop(release);
+
+            let owner = resumed.iter().find(|row| !row.is_thread).unwrap();
+            assert_eq!(owner.availability.get(Metric::Cpu), Availability::Available);
+            for thread in resumed.iter().filter(|row| row.is_thread) {
+                assert_eq!(
+                    thread.availability.get(Metric::Cpu),
+                    Availability::WarmingUp
+                );
+                assert_eq!(thread.percent_cpu, 0.0);
+            }
+            assert!(
+                measured.iter().any(|row| {
+                    let same_thread = |prior: &crate::row::Row| {
+                        prior.thread_id == row.thread_id && prior.starttime == row.starttime
+                    };
+                    row.is_thread
+                        && initial.iter().any(same_thread)
+                        && resumed.iter().any(same_thread)
+                        && row.availability.get(Metric::Cpu) == Availability::Available
+                }),
+                "a continuing thread should have a measured interval after warm-up"
+            );
+        });
+    }
 
     #[test]
     fn delta_is_tick_wise() {

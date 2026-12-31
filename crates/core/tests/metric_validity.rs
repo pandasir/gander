@@ -13,6 +13,8 @@ fn unavailable_values_follow_real_zero_in_both_sort_directions() {
         Field::Time,
         Field::Priority,
         Field::Nlwp,
+        Field::Processor,
+        Field::SchedPolicy,
     ] {
         let mut unknown = Row::new(1);
         unknown.availability = MetricAvailability::all(Availability::PermissionDenied);
@@ -25,11 +27,65 @@ fn unavailable_values_follow_real_zero_in_both_sort_directions() {
         busy.time_ticks = 100;
         busy.priority = 30;
         busy.nlwp = 4;
+        busy.processor = 7;
+        busy.sched_policy = 2;
         let rows = [unknown, zero, busy];
         for dir in [Dir::Asc, Dir::Desc] {
             let mut order = [0, 1, 2];
             sort_order(&rows, &mut order, Sort { field, dir });
-            assert_eq!(order[2], 0, "{field:?} {dir:?}");
+            let expected = if dir == Dir::Asc {
+                [1, 2, 0]
+            } else {
+                [2, 1, 0]
+            };
+            assert_eq!(order, expected, "{field:?} {dir:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn optional_metrics_sort_missing_last_and_break_ties_by_identity() {
+    for field in [
+        Field::Pss,
+        Field::Epss,
+        Field::Private,
+        Field::Swap,
+        Field::GpuPercent,
+        Field::GpuTime,
+        Field::CpuDelayPercent,
+        Field::IoDelayPercent,
+        Field::SwapDelayPercent,
+    ] {
+        let measured = |pid, value: u64| {
+            let mut row = Row::default_for_test(pid);
+            match field {
+                Field::Pss => row.pss = Some(value),
+                Field::Epss => row.epss = Some(value),
+                Field::Private => row.private = Some(value),
+                Field::Swap => row.swap_bytes = Some(value),
+                Field::GpuPercent => row.gpu_percent = Some(value as f32),
+                Field::GpuTime => row.gpu_ns = Some(value),
+                Field::CpuDelayPercent => row.cpu_delay_percent = Some(value as f32),
+                Field::IoDelayPercent => row.io_delay_percent = Some(value as f32),
+                Field::SwapDelayPercent => row.swap_delay_percent = Some(value as f32),
+                _ => unreachable!(),
+            }
+            row
+        };
+        let mut missing = Row::default_for_test(1);
+        missing.starttime = 10;
+        let mut newer = missing.clone();
+        newer.starttime = 20;
+        let zero = measured(2, 0);
+        let mut worker = zero.clone();
+        worker.is_thread = true;
+        worker.thread_id = Some(102);
+        let rows = [missing, newer, zero, worker, measured(3, 5)];
+        for (dir, expected) in [(Dir::Asc, [2, 3, 4, 0, 1]), (Dir::Desc, [4, 2, 3, 0, 1])] {
+            let mut order = [1, 0, 3, 2, 4];
+            sort_order(&rows, &mut order, Sort { field, dir });
+            assert_eq!(order, expected, "{field:?} {dir:?}");
         }
     }
 }

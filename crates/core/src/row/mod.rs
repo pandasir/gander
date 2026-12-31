@@ -3,7 +3,7 @@
 mod field;
 mod render;
 
-pub use field::{Align, Field, FieldMeta};
+pub use field::{Align, Field, FieldMeta, DEFAULT_COLUMNS};
 
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ bitflags_like::flags! {
         const STALE_EXE = 1 << 2;
         const STALE_LIB = 1 << 3;
         const NEW = 1 << 4;
+        const UNKNOWN_UID = 1 << 5;
     }
 }
 
@@ -243,6 +244,22 @@ pub struct Row {
     pub flags: RowFlags,
 }
 
+#[test]
+fn owner_availability_is_independent_of_uid_and_other_flags() {
+    let mut row = Row::default_for_test(42);
+    row.flags = RowFlags::USERLAND_THREAD.insert(RowFlags::STALE_EXE);
+    let other_flags = row.flags;
+    assert_eq!(row.uid, 0);
+    assert!(row.uid_known());
+
+    row.flags = row.flags.insert(RowFlags::UNKNOWN_UID);
+    assert!(!row.uid_known());
+
+    row.uid = 1000;
+    row.flags = row.flags.remove(RowFlags::UNKNOWN_UID);
+    assert!(row.uid_known());
+    assert_eq!(row.flags, other_flags);
+}
 
 #[cfg(test)]
 mod base_name_tests {

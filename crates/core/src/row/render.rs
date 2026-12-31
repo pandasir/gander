@@ -1,4 +1,4 @@
-use super::{CommBuf, CpuTicks, Field, Row, RowFlags};
+use super::{CommBuf, CpuTicks, Row, RowFlags};
 use crate::Pid;
 
 impl Row {
@@ -91,6 +91,11 @@ impl Row {
         self.flags.contains(RowFlags::KERNEL_THREAD)
     }
 
+    /// Whether the owner was observed, including a real UID of zero.
+    pub fn uid_known(&self) -> bool {
+        !self.flags.contains(RowFlags::UNKNOWN_UID)
+    }
+
     /// The value that identifies this row across samples.
     ///
     /// `pid` for a process, a thread-specific id for a thread. Used wherever a
@@ -176,4 +181,3 @@ impl Row {
         }
     }
 }
-

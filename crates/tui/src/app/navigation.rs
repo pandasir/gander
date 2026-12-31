@@ -10,7 +10,13 @@ impl App {
     }
 
     pub(super) fn open_user_picker(&mut self) -> Reaction {
-        let mut ids: Vec<_> = self.table.rows.iter().filter(|row| row.uid_known()).map(|row| row.uid).collect();
+        let mut ids: Vec<_> = self
+            .table
+            .rows
+            .iter()
+            .filter(|row| row.uid_known())
+            .map(|row| row.uid)
+            .collect();
         ids.sort_unstable();
         ids.dedup();
         let mut owners = vec![(None, "All users".to_string())];
@@ -100,12 +106,7 @@ impl App {
                 Dir::Asc
             };
         } else {
-            self.table.sort.field = field;
-            self.table.sort.dir = if field.default_sort_desc() {
-                Dir::Desc
-            } else {
-                Dir::Asc
-            };
+            self.table.sort = table::Sort::for_field(field);
         }
         self.sync_sort_to_tab();
     }

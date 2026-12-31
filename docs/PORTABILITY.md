@@ -12,22 +12,22 @@ design.
 
 | | Linux | macOS | FreeBSD |
 |---|---|---|---|
-| Process list | `/proc` scan | `proc_listallpids` + `PROC_PIDTASKALLINFO` | `sysctl(KERN_PROC_PROC)` → `kinfo_proc[]` |
+| Process list | `/proc` scan | `sysctl(KERN_PROC_ALL)` | `sysctl(KERN_PROC_PROC)` → `kinfo_proc[]` |
 | CPU% | tick deltas from `/proc/<pid>/stat` | nanosecond deltas ÷ wall-clock interval | `ki_runtime` microsecond deltas ÷ wall-clock interval |
 | Per-core CPU | `/proc/stat` | `host_processor_info` | `kern.cp_times` |
 | Memory | `/proc/meminfo` | `host_statistics64` + `hw.memsize` | `vm.stats.vm.v_*` |
 | Swap | `/proc/meminfo` | `sysctl(vm.swapusage)` → `struct xsw_usage` | `kvm_getswapinfo(3)` |
 | Load average | `/proc/loadavg` | `getloadavg(3)` | `getloadavg(3)` |
 | Boot time | `/proc/uptime` | `sysctl(kern.boottime)` | `sysctl(kern.boottime)` |
-| Start time | field 22 of `stat` (ticks) | `pbi_start_tvsec/tvusec` | `ki_start` (a `timeval`) |
+| Start time | field 22 of `stat` (ticks) | `p_starttime` from `KERN_PROC_ALL` | `ki_start` (a `timeval`) |
 | cmdline | `/proc/<pid>/cmdline` | `sysctl(KERN_PROCARGS2)` | `sysctl(KERN_PROC_ARGS)` |
 | exe | `readlink /proc/<pid>/exe` | `proc_pidpath` | `sysctl(KERN_PROC_PATHNAME)` |
 | cwd | `readlink /proc/<pid>/cwd` | `proc_pidinfo(PROC_PIDVNODEPATHINFO)` | `sysctl(KERN_PROC_CWD)` → `struct kinfo_file` |
-| uid | `/proc/<pid>/status` | `proc_bsdinfo.pbi_uid` | `kinfo_proc.ki_uid` |
+| uid | `/proc/<pid>/status` | `e_pcred.p_ruid` from `KERN_PROC_ALL` | `kinfo_proc.ki_uid` |
 | session | field 4 of `stat` | `getsid(2)` | `kinfo_proc.ki_sid` |
 | tty / tpgid | fields 5 and 8 of `stat` | `e_tdev` / `e_tpgid` from `proc_bsdinfo` | `ki_tdev` / `ki_tpgid` |
 | threads | `/proc/<pid>/task` | `PROC_PIDLISTTHREADS` + `PROC_PIDTHREADINFO` | `sysctl(KERN_PROC_PID\|KERN_PROC_INC_THREAD)` |
-| priority | field 18 of `stat` | `pbi_nice` | `ki_pri.pri_level` |
+| priority | field 18 of `stat` | `pti_priority` for tasks, `pth_curpri` for threads | `ki_pri.pri_level` |
 | per-process disk I/O | `/proc/<pid>/io` — *read by nothing; no column exists* | `proc_pid_rusage` — *readable, not shown* | `ki_rusage` — counts I/O operations, not bytes |
 | host network throughput | `/proc/net/dev` | `sysctl(NET_RT_IFLIST2)` → `if_data64` | `sysctl(NET_RT_IFLIST)` → `if_data` |
 | host disk throughput | `/proc/diskstats` + `/sys/block` | none without IOKit | `devstat_getdevs(3)` |
@@ -162,15 +162,14 @@ reintroduced:
    is `now - start`, never `uptime - start` (that yields 0).
 5. **`p_stat` is mostly `SRUN`.** Use `pti_numrunning` for R-vs-S, keeping
    `SSTOP`/`SZOMB` from `p_stat`. htop does this in `darwin/DarwinProcess.c`.
-6. **CPU% divides by wall-clock time, not tick deltas.** `proc_taskinfo` reports
-   nanoseconds; there is no tick counter to difference.
+6. **CPU% uses elapsed wall-clock time.** Convert process CPU time from Mach
+   ticks to nanoseconds before dividing its delta by the sampling interval.
 7. **`proc_listallpids` returns a count, not bytes**, and the size can grow between
    calls. Retry with headroom when the buffer comes back full.
 8. **`host_processor_info` allocates a Mach array.** Not calling `vm_deallocate`
    leaks a page per sample.
-9. **`libc` has no Darwin `kinfo_proc`.** `PROC_PIDTASKALLINFO` provides both the
-   BSD and task structures in one call, which is fewer syscalls than htop's
-   `sysctl(KERN_PROC_ALL)` + `proc_pidinfo` pair.
+9. **`libc` has no Darwin `kinfo_proc`.** The sampler decodes the process list
+   by offset and requests BSD details and task counters together for each PID.
 10. **`pth_user_time` is nanoseconds; `pti_total_user` is Mach ticks.** The two
     look alike and measure the same thing in different units. Verified by burning
     CPU for two seconds on one thread: the per-thread sum came to 1.141 s while
@@ -224,12 +223,12 @@ Those offsets were not guessed. Each was verified against `ps(1)` on arm64:
 | field | offset | how it was verified |
 |---|---|---|
 | `p_starttime.tv_sec` | 0 | plausible Unix seconds for every row |
-| `p_stat` | 32 | histogram matches `ps -o stat=` (4 = SSLEEP dominates) |
+| `p_stat` | 36 | state histogram, with `pti_numrunning` for running tasks |
 | `p_pid` | 40 | matches `getpid()` and `ps -p` |
 | `p_nice` | 242 | `renice -n 10` a child, find the byte that becomes 10 |
 | `p_comm` | 243 | `"launchd"` for pid 1 |
 | `e_ppid` | 560 | matches `getppid()` |
-| `e_ucred.cr_uid` | 392 | matches `getuid()`, 0 for pid 1 |
+| `e_pcred.p_ruid` | 392 | matches `getuid()`, 0 for pid 1 |
 
 `kinfo::validate()` re-runs the pid-1 and self checks at startup, and
 `kinfo::tests` asserts them on every test run, so a layout change fails loudly
@@ -330,7 +329,7 @@ parameter.
 
 ## Process ownership
 
-The uid comes from `KERN_PROC_ALL` (`e_ucred.cr_uid` at offset 392) and is
+The uid comes from `KERN_PROC_ALL` (`e_pcred.p_ruid` at offset 392) and is
 displayed as a login name resolved through `getpwuid_r`.
 
 Two bugs lived here:
@@ -465,19 +464,34 @@ also why `htop` runs `sudo htop` when you want full detail.
 
 ### macOS task counters
 
-The Tasks meter follows htop's `darwin/DarwinProcess.c` and `TasksMeter.c`:
+Each sample enumerates processes with `KERN_PROC_ALL` and issues one
+`PROC_PIDTASKALLINFO` query per PID. A complete result supplies both BSD
+details and the embedded `proc_taskinfo`. A failed or short result triggers
+one `PROC_PIDTASKINFO` fallback. If that also fails, the row retains its
+enumerated identity, owner and nice value. The fallback error determines the
+availability of the task metrics.
+
+The Tasks meter follows the counting rules in htop's `darwin/DarwinProcess.c`
+and `TasksMeter.c`.
 
 - Include PID 0 (`kernel_task`) from `KERN_PROC_ALL` in the process count.
-- Sum `pti_threadnum` from successful `proc_pidinfo(PROC_PIDTASKINFO)` calls.
-  Failed reads contribute no threads, rather than an assumed one.
+- Sum `pti_threadnum` once per readable process, using either query path.
+  Processes with unavailable counters contribute zero threads.
 - Sum `pti_numrunning`, capped at the number of CPUs, for `running`.
 - Report `0 kthr`, as htop's Darwin backend does; there is no independent kernel
   thread counter in this backend.
 
-The text format is `Tasks: 540, 2386 thr, 0 kthr; 3 running`, without extra
-permission warnings. Counters are collected during the process scan, not from
-expanded UI thread rows. In particular, a hidden thread row must not cause its
-process's thread count to be added twice.
+Expanded thread rows inherit the current process row's terminal, groups,
+session, paths and memory availability. The sampler uses the task result to
+interpret an empty thread list. Readable processes resolve `getsid` when their
+identity cache refreshes. Inaccessible tasks can still supply a session through
+a separate `getsid` call. PID 0 skips this call because `getsid(0)` would return
+the monitor's own session.
+
+On macOS 15.7.1 arm64, 1,033 paired reads of the same process incarnations
+agreed on thread count, priority, memory sizes and faults. The running-thread
+count changed during one read sequence. Both task interfaces returned CPU
+time in Mach ticks, while `PROC_PIDTHREADINFO` returned nanoseconds.
 
 ## Deliberate omissions on macOS
 

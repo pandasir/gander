@@ -141,6 +141,7 @@ pub fn render_field(
         Field::Pgrp => row.pgrp.to_string(),
         Field::Comm => row.display_command().to_string(),
         Field::State => (row.state as char).to_string(),
+        Field::User if !row.uid_known() => "-".into(),
         Field::User => users.name(row.uid).to_string(),
         Field::Priority => row.priority.to_string(),
         Field::Nice => row.nice.to_string(),
@@ -1046,4 +1047,3 @@ pub(super) fn draw_signal_picker(
 pub(super) fn _style_helper(theme: &Theme) -> Style {
     theme.row_normal
 }
-

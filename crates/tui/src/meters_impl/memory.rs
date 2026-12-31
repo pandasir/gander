@@ -1,5 +1,10 @@
 use super::*;
 
+/// A memory meter that keeps the whole breakdown, not just used/total.
+///
+/// The bar is drawn from the platform's memory-class list, so the bar and the
+/// `used/total` label cannot disagree — the previous hand-rolled formula did
+/// exactly that (`docs/PORTABILITY.md`).
 pub struct MemoryMeter {
     pub(super) value: f32,
     text: String,
@@ -116,11 +121,6 @@ simple_meter!(
 );
 
 // ---------------------------------------------------------------------------
-// Load average
-// ---------------------------------------------------------------------------
-
-/// 1/5/15-minute load average.
-
 // zram
 // ---------------------------------------------------------------------------
 
@@ -444,4 +444,3 @@ impl Meter for HugePagesMeter {
         );
     }
 }
-

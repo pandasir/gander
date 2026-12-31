@@ -12,12 +12,49 @@ use std::ffi::CStr;
 
 use libc::{c_int, c_void};
 
-/// One entry of the `sysctl(KERN_PROC_ALL)` result that we actually use.
-///
-/// Sourced from `proc_bsdinfo` rather than `kinfo_proc`: `libc` does not expose
-/// Darwin's `kinfo_proc` (its layout is large and version-sensitive), while
-/// `proc_bsdinfo` carries every field we need and arrives in the same
-/// `PROC_PIDTASKALLINFO` call as the task info.
+/// Per-PID calls made on the current test thread, including cache misses and
+/// thread enumeration. Counting is compiled out of the timed benchmarks.
+#[cfg(test)]
+pub(super) mod queries {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[derive(Default, Debug)]
+    pub struct Counts {
+        pub combined: usize,
+        pub incomplete: usize,
+        pub task_only: usize,
+        pub session: usize,
+        pub refresh: usize,
+    }
+
+    thread_local! {
+        static CALLS: RefCell<HashMap<u32, Counts>> = RefCell::default();
+    }
+
+    pub fn record(pid: u32, update: impl FnOnce(&mut Counts)) {
+        CALLS.with_borrow_mut(|calls| update(calls.entry(pid).or_default()));
+    }
+
+    pub fn take() -> HashMap<u32, Counts> {
+        CALLS.with_borrow_mut(std::mem::take)
+    }
+}
+
+/// A session may be visible independently of the task counters.
+pub(super) fn session_id(pid: u32) -> u32 {
+    // getsid(0) describes the caller, not kernel_task.
+    if pid == 0 {
+        return 0;
+    }
+    #[cfg(test)]
+    queries::record(pid, |q| q.session += 1);
+    // SAFETY: getsid only queries the session of the given PID.
+    let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+    sid.max(0) as u32
+}
+
+/// BSD details supplied by the combined libproc query.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct KInfoProc {
     pub pid: u32,
@@ -105,7 +142,8 @@ pub struct TaskAllInfo {
 /// `EPERM`/`ESRCH` are normal: system processes are not readable by a normal
 /// user, and processes die mid-scan.
 pub fn task_all_info(pid: u32) -> Option<TaskAllInfo> {
-    let mut info = std::mem::MaybeUninit::<libc::proc_taskallinfo>::zeroed();
+    // SAFETY: Both nested structs contain only integers and fixed-size arrays.
+    let mut info: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
     let want = std::mem::size_of::<libc::proc_taskallinfo>() as c_int;
     // SAFETY: the buffer is exactly `size_of::<proc_taskallinfo>()` bytes and
     // writable; the kernel writes that many and returns the byte count.
@@ -114,15 +152,22 @@ pub fn task_all_info(pid: u32) -> Option<TaskAllInfo> {
             pid as c_int,
             libc::PROC_PIDTASKALLINFO,
             0,
-            info.as_mut_ptr().cast::<c_void>(),
+            std::ptr::from_mut(&mut info).cast(),
             want,
         )
     };
-    if got != want {
+    #[cfg(test)]
+    queries::record(pid, |q| {
+        q.combined += 1;
+        q.incomplete += usize::from(got != want);
+    });
+    decode_task_all_info(&info, got)
+}
+
+fn decode_task_all_info(info: &libc::proc_taskallinfo, got: c_int) -> Option<TaskAllInfo> {
+    if got != std::mem::size_of_val(info) as c_int {
         return None;
     }
-    // SAFETY: `got == want` means the whole struct was initialised.
-    let info = unsafe { info.assume_init() };
 
     let b = &info.pbsd;
     let mut comm = [0u8; 17];
@@ -154,16 +199,7 @@ pub fn task_all_info(pid: u32) -> Option<TaskAllInfo> {
             },
             comm,
         },
-        task: TaskInfo {
-            user_ns: info.ptinfo.pti_total_user,
-            system_ns: info.ptinfo.pti_total_system,
-            virtual_size: info.ptinfo.pti_virtual_size,
-            resident_size: info.ptinfo.pti_resident_size,
-            faults: info.ptinfo.pti_faults as u32,
-            threads: info.ptinfo.pti_threadnum as u32,
-            running_threads: info.ptinfo.pti_numrunning as u32,
-            priority: info.ptinfo.pti_priority,
-        },
+        task: TaskInfo::from_native(&info.ptinfo),
     })
 }
 
@@ -243,6 +279,15 @@ impl ThreadInfo {
 /// number of threads, and zero-fills the unused tail. A full buffer therefore has
 /// to be retried with more room rather than treated as exact.
 pub fn list_threads(pid: u32) -> Option<Vec<u64>> {
+    list_threads_with_access(pid, || task_all_info(pid).is_some())
+}
+
+/// A zero-length reply needs a readability check. During a scan the caller
+/// already has the answer from the process pass.
+pub(super) fn list_threads_with_access(
+    pid: u32,
+    task_readable: impl FnOnce() -> bool,
+) -> Option<Vec<u64>> {
     // No documented upper bound on the thread count, and the kernel does not
     // report a size hint here (a null buffer returns 0), so grow on demand.
     for capacity in [64usize, 512, 4096, 16384] {
@@ -263,9 +308,7 @@ pub fn list_threads(pid: u32) -> Option<Vec<u64>> {
             return None;
         }
         if got == 0 {
-            // Either the process is not ours, or it has no threads. Distinguish
-            // by asking for the task info: a readable process always has >= 1.
-            return scan_task_thread_count(pid).map(|_| Vec::new());
+            return task_readable().then(Vec::new);
         }
         let count = got as usize / std::mem::size_of::<u64>();
         // A full buffer means the thread count may have been truncated.
@@ -286,12 +329,6 @@ pub fn list_threads(pid: u32) -> Option<Vec<u64>> {
 
 /// `PROC_PIDLISTTHREADS` flavor number, absent from `libc`'s constants.
 const PROC_PIDLISTTHREADS: c_int = 6;
-
-/// Thread count from `proc_taskinfo`, used only to tell "unreadable" from
-/// "empty" in [`list_threads`].
-fn scan_task_thread_count(pid: u32) -> Option<u32> {
-    task_all_info(pid).map(|info| info.task.threads)
-}
 
 /// Everything `proc_pidinfo` reports about one thread.
 pub fn thread_info(pid: u32, handle: u64) -> Option<ThreadInfo> {
@@ -329,11 +366,12 @@ pub fn thread_info(pid: u32, handle: u64) -> Option<ThreadInfo> {
     })
 }
 
-/// Per-process task info from `proc_pidinfo(PROC_PIDTASKINFO)`.
+/// Per-process task counters returned by both libproc task queries.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TaskInfo {
-    /// Monotonic nanoseconds of CPU time.
+    /// Raw Mach ticks, converted to nanoseconds by the sampler.
     pub user_ns: u64,
+    /// Raw Mach ticks, in the same units as `user_ns`.
     pub system_ns: u64,
     pub virtual_size: u64,
     pub resident_size: u64,
@@ -343,12 +381,29 @@ pub struct TaskInfo {
     pub priority: i32,
 }
 
+impl TaskInfo {
+    fn from_native(info: &libc::proc_taskinfo) -> Self {
+        Self {
+            user_ns: info.pti_total_user,
+            system_ns: info.pti_total_system,
+            virtual_size: info.pti_virtual_size,
+            resident_size: info.pti_resident_size,
+            faults: info.pti_faults as u32,
+            threads: info.pti_threadnum as u32,
+            running_threads: info.pti_numrunning as u32,
+            priority: info.pti_priority,
+        }
+    }
+}
+
 /// Task counters from the same libproc flavor used by htop's Darwin backend.
 pub fn task_info(pid: u32) -> Option<TaskInfo> {
     task_info_checked(pid).ok()
 }
 
 pub fn task_info_checked(pid: u32) -> std::io::Result<TaskInfo> {
+    #[cfg(test)]
+    queries::record(pid, |q| q.task_only += 1);
     let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
     let want = std::mem::size_of::<libc::proc_taskinfo>() as c_int;
     // SAFETY: the buffer and size match PROC_PIDTASKINFO's output structure.
@@ -373,16 +428,7 @@ pub fn task_info_checked(pid: u32) -> std::io::Result<TaskInfo> {
     }
     // SAFETY: libproc returned the full initialized structure.
     let info = unsafe { info.assume_init() };
-    Ok(TaskInfo {
-        user_ns: info.pti_total_user,
-        system_ns: info.pti_total_system,
-        virtual_size: info.pti_virtual_size,
-        resident_size: info.pti_resident_size,
-        faults: info.pti_faults as u32,
-        threads: info.pti_threadnum as u32,
-        running_threads: info.pti_numrunning as u32,
-        priority: info.pti_priority,
-    })
+    Ok(TaskInfo::from_native(&info))
 }
 
 /// The executable path of a process, if readable.
@@ -950,6 +996,21 @@ pub fn getpriority(pid: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_combined_records_supply_task_counters() {
+        // SAFETY: This fixture contains only integers and fixed-size arrays.
+        let mut record: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+        record.ptinfo.pti_threadnum = 6;
+        record.ptinfo.pti_priority = 31;
+        let size = std::mem::size_of_val(&record) as c_int;
+        for got in [-1, 0, size - 1] {
+            assert!(decode_task_all_info(&record, got).is_none());
+        }
+        let all = decode_task_all_info(&record, size).unwrap();
+        assert_eq!(all.task.threads, 6);
+        assert_eq!(all.task.priority, 31);
+    }
 
     #[test]
     fn live_process_list_is_non_empty() {

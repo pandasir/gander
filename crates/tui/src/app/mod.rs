@@ -21,27 +21,19 @@ use crate::meters::{Meter, MeterMode};
 use crate::meters_impl;
 use crate::theme::Theme;
 
-#[path = "navigation.rs"]
-
-
-/// Which screen has focus. htop's `Panel` stack becomes this enum.
-
-
-mod navigation;
 mod events;
+mod navigation;
 mod panels;
 mod state;
 
-pub use events::{span_title, Key};
 use events::*;
+pub use events::{render_field, span_title, Key};
 pub use state::{App, Input, InputKind, LayoutKind, Reaction, Screen};
 
 #[cfg(test)]
-mod safety_tests;
-
-#[cfg(test)]
-#[path = "monitoring_tests.rs"]
 mod monitoring_tests;
+#[cfg(test)]
+mod safety_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1949,32 +1941,23 @@ mod container_column_tests {
         assert_eq!(render(&row, Field::SwapDelayPercent), "100.0");
     }
 
-    /// Sorting by a delay column must put unread rows with the zeros rather than
-    /// above them: a row nobody measured must not outrank one that was.
     #[cfg(target_os = "linux")]
     #[test]
-    fn unread_delay_rows_sort_with_zero_not_above() {
+    fn unread_delay_ranks_after_measured_zero_in_both_directions() {
         use gander_core::table::{sort_order, Dir, Sort};
 
-        let mut measured = Row::default_for_test(1);
-        measured.io_delay_percent = Some(5.0);
-        let unread = Row::default_for_test(2);
-        let rows = vec![unread, measured];
-
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        sort_order(
-            &rows,
-            &mut order,
-            Sort {
-                field: Field::IoDelayPercent,
-                dir: Dir::Desc,
-            },
-        );
-        assert_eq!(
-            rows[order[0]].pid, 1,
-            "the measured row sorts above the unread one"
-        );
-        assert_eq!(rows[order[1]].pid, 2);
+        let mut rows = [1, 2, 3].map(Row::default_for_test);
+        rows[1].io_delay_percent = Some(0.0);
+        rows[2].io_delay_percent = Some(5.0);
+        let field = Field::IoDelayPercent;
+        for (dir, expected) in [
+            (Dir::Asc, ["0.0", "5.0", "-"]),
+            (Dir::Desc, ["5.0", "0.0", "-"]),
+        ] {
+            let mut order = [0, 1, 2];
+            sort_order(&rows, &mut order, Sort { field, dir });
+            assert_eq!(order.map(|i| render(&rows[i], field)), expected);
+        }
     }
 
     #[test]
@@ -2781,5 +2764,21 @@ mod newly_reachable_column_tests {
         assert_eq!(render(&r, Field::SchedPolicy), "deadline");
         r.sched_policy = 200;
         assert_eq!(render(&r, Field::SchedPolicy), "?");
+    }
+
+    #[test]
+    fn missing_scheduling_fields_are_independent_of_observed_zero() {
+        use gander_core::metrics::{Availability, Metric};
+
+        let mut r = row(1);
+        assert_eq!(render(&r, Field::Processor), "0");
+        assert_eq!(render(&r, Field::SchedPolicy), "other");
+        r.availability
+            .set(Metric::Processor, Availability::ReadError);
+        assert_eq!(render(&r, Field::Processor), "-");
+        assert_eq!(render(&r, Field::SchedPolicy), "other");
+        r.availability
+            .set(Metric::SchedPolicy, Availability::ReadError);
+        assert_eq!(render(&r, Field::SchedPolicy), "-");
     }
 }

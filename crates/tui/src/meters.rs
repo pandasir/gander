@@ -354,7 +354,10 @@ impl CpuMeter {
     ///
     /// The order and colors must match the legend in `htop.1` METERS:
     /// nice, normal, kernel, irq, soft-irq, steal, guest, io-wait.
-    fn segments_for(theme: &Theme, delta: &gander_core::system::CpuTimes) -> Vec<Segment> {
+    pub(crate) fn segments_for(
+        theme: &Theme,
+        delta: &gander_core::system::CpuTimes,
+    ) -> Vec<Segment> {
         let total = delta.total().max(1) as f32;
         vec![
             Segment {

@@ -51,6 +51,94 @@ fn selection_distinguishes_threads_sharing_a_pid() {
 }
 
 #[test]
+fn shared_pid_thread_selection_survives_reordering_until_its_owner_folds() {
+    let parent = row(9, 90, 0.0);
+    let mut owner = row(10, 100, 0.0);
+    owner.ppid = parent.pid;
+    let target = ProcessTarget::from(&owner);
+    let mut first = row(10, 100, 90.0);
+    first.is_thread = true;
+    first.thread_id = Some(101);
+    first.ppid = 10;
+    first.comm.try_push_str("worker-a").unwrap();
+    let mut second = row(10, 100, 10.0);
+    second.is_thread = true;
+    second.thread_id = Some(102);
+    second.ppid = 10;
+    second.comm.try_push_str("worker-b").unwrap();
+    let other = row(20, 200, 0.0);
+    let mut app = App::new(Config {
+        show_userland_threads: true,
+        ..Default::default()
+    });
+    app.apply_sample(
+        SystemSnapshot::default(),
+        vec![
+            parent.clone(),
+            owner.clone(),
+            first.clone(),
+            second.clone(),
+            other.clone(),
+        ],
+    );
+    app.handle_key(Key::Down);
+    assert_eq!(app.selected_row().unwrap().thread_id, Some(102));
+
+    first.percent_cpu = 10.0;
+    second.percent_cpu = 90.0;
+    app.apply_sample(
+        SystemSnapshot::default(),
+        vec![parent, owner, second, first, other],
+    );
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.selected_row().unwrap().thread_id, Some(102));
+    for key in [
+        Key::Char('c'),
+        Key::Char('I'),
+        Key::Tab,
+        Key::F(4),
+        Key::Char('b'),
+    ] {
+        app.handle_key(key);
+        assert_eq!(app.selected_row().unwrap().thread_id, Some(102), "{key:?}");
+    }
+    assert_eq!(app.table.visible(), 1);
+    assert_eq!(app.tags, [target].into_iter().collect());
+    app.handle_key(Key::Esc);
+    app.handle_key(Key::Char('t'));
+    assert_eq!(app.selected_row().unwrap().thread_id, Some(102));
+
+    app.collapsed.insert((10, 100));
+    app.reorder();
+    assert_eq!(app.selected_row().unwrap().identity(), 10);
+    assert!(!app.selected_row().unwrap().is_thread);
+    app.handle_key(Key::Char('+'));
+    app.jump_to_match("worker-b");
+    assert_eq!(app.selected_row().unwrap().thread_id, Some(102));
+    app.handle_key(Key::Char('*'));
+    assert_eq!(app.selected_row().unwrap().identity(), 9);
+}
+
+#[test]
+fn subtree_tags_expire_on_pid_reuse_without_retargeting_the_signal_picker() {
+    let parent = row(10, 100, 90.0);
+    let mut child = row(11, 110, 10.0);
+    child.ppid = 10;
+    let original = [ProcessTarget::from(&parent), ProcessTarget::from(&child)];
+    let mut app = app(vec![parent.clone(), child.clone()]);
+    app.handle_key(Key::Char('c'));
+    app.handle_key(Key::F(9));
+    assert_eq!(app.action_targets, original);
+
+    child.starttime += 1;
+    child.percent_cpu = 95.0;
+    app.apply_sample(SystemSnapshot::default(), vec![child, parent]);
+    assert_eq!(app.tags, [original[0]].into_iter().collect());
+    assert!(matches!(app.screen, Screen::SignalPicker { .. }));
+    assert_eq!(app.action_targets, original);
+}
+
+#[test]
 fn tags_expire_when_process_exits_or_pid_is_reused() {
     let mut app = app(vec![row(7, 10, 0.0), row(8, 20, 0.0)]);
     app.toggle_tag();

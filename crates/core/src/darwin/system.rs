@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::darwin::{parse, scan, units, DarwinPlatform};
 use crate::metrics::{Availability, Metric, MetricAvailability};
 use crate::row::{Row, RowFlags};
-use crate::system::{CpuTimes, MemInfo, SystemSnapshot, TaskStats};
+use crate::system::{set_thread_cpu, CpuTimes, MemInfo, SystemSnapshot, TaskStats};
 use crate::table::{Cache, Stable};
 use crate::Pid;
 
@@ -174,20 +174,22 @@ impl PlatformSampler for Sampler {
         self.prev_net = Some((net, at));
 
         // --- processes -------------------------------------------------------
-        // `KERN_PROC_ALL` sees every process; `proc_pidinfo` cannot. If the
-        // layout self-check fails, fall back to the libproc-only path rather
-        // than showing wrong numbers.
-        let procs = match crate::darwin::kinfo::list_processes() {
-            Ok(list) if !list.is_empty() => list,
-            _ => Vec::new(),
-        };
+        // KERN_PROC_ALL includes processes whose task counters are inaccessible.
+        let procs = crate::darwin::kinfo::list_processes().unwrap_or_default();
         let interval = self
             .prev_at
             .map(|p| at.duration_since(p).as_secs_f64())
             .unwrap_or(0.0);
-        let (mut rows, tasks) = self.read_rows(&procs, interval, now_secs, mem.total);
+        let (mut rows, tasks) = self.read_rows(
+            &procs,
+            interval,
+            now_secs,
+            mem.total,
+            scan::task_all_info,
+            scan::task_info_checked,
+        );
         if self.show_threads {
-            let threads = self.read_threads(&procs, &rows, interval, mem.total);
+            let threads = self.read_threads(&rows, interval);
             rows.extend(threads);
         }
 
@@ -232,6 +234,10 @@ impl PlatformSampler for Sampler {
 
     fn set_scan_options(&mut self, opts: crate::ScanOptions) {
         self.show_threads = opts.threads;
+        if !opts.threads {
+            // Process-only scans advance the clock without reading thread counters.
+            self.prev_threads.clear();
+        }
         // `smaps` and `gpu` are Linux-only reads; macOS has neither
         // `/proc/<pid>/smaps_rollup` nor `drm-usage-stats`, so a request for them
         // changes nothing here rather than being silently half-honoured.
@@ -259,43 +265,18 @@ impl Sampler {
     ///
     /// Threads inherit the process's uid, command line and exe, so only their own
     /// CPU counters and name are read here.
-    fn read_threads(
-        &mut self,
-        procs: &[crate::darwin::kinfo::RawProc],
-        proc_rows: &[Row],
-        interval_secs: f64,
-        mem_total: u64,
-    ) -> Vec<Row> {
+    fn read_threads(&mut self, proc_rows: &[Row], interval_secs: f64) -> Vec<Row> {
         let mut out = Vec::new();
         let mut next_prev: HashMap<(Pid, u64), PrevThread> =
             HashMap::with_capacity(self.prev_threads.len());
-        // Memory is per address space, not per thread: every thread of a process
-        // reports the same RSS on Linux too (`/proc/<pid>/task/<tid>/stat` field
-        // 24 is the mm's figure). Inheriting it here keeps the two backends
-        // consistent instead of showing a column of zeroes on macOS.
-        let mem_of: HashMap<Pid, (u64, u64, u64, MetricAvailability)> = proc_rows
-            .iter()
-            .map(|r| (r.pid, (r.res, r.virt, r.elapsed, r.availability)))
-            .collect();
-
-        for kp in procs {
-            let pid = kp.pid;
-            // Threads are only listable for processes we can inspect at all.
-            let Some(handles) = scan::list_threads(pid) else {
+        for leader in proc_rows {
+            let pid = leader.pid;
+            let start_usec = leader.starttime;
+            let Some(handles) = scan::list_threads_with_access(pid, || {
+                leader.availability.get(Metric::Threads).is_available()
+            }) else {
                 continue;
             };
-            if handles.is_empty() {
-                continue;
-            }
-
-            // Identity is the process's, already cached under the leader's pid by
-            // `read_rows`. Reuse it rather than re-reading `KERN_PROCARGS2` for
-            // every thread of the same process.
-            let start_usec = kp
-                .start_sec
-                .saturating_mul(1_000_000)
-                .saturating_add(kp.start_usec);
-            let stable = self.identity(pid, start_usec);
 
             for (index, handle) in handles.into_iter().enumerate() {
                 // Index 0 is the main thread, which is the process row. It is
@@ -323,7 +304,10 @@ impl Sampler {
                 // is unique within a sample, and a handle is stable for as long as
                 // the thread lives.
                 let cpu_ns = ti.user_ns.saturating_add(ti.system_ns);
-                let prev = self.prev_threads.get(&(pid, handle)).copied();
+                let prev = self
+                    .prev_threads
+                    .get(&(pid, handle))
+                    .map(|p| (p.start_usec, p.cpu_ns));
 
                 // A macOS thread has no pid of its own, so `pid` stays the
                 // leader's and the thread gets its own identity. Using the
@@ -332,35 +316,31 @@ impl Sampler {
                 // `pid`.
                 let mut row = Row::new(pid);
                 row.availability = MetricAvailability::all(Availability::Available);
-                row.availability.set(Metric::Cpu, Availability::WarmingUp);
                 row.thread_id = Some(thread_identity(pid, handle));
                 row.tgid = pid;
                 row.is_thread = true;
                 row.ppid = pid;
                 row.starttime = start_usec;
-                row.uid = kp.uid;
-                row.pgrp = stable.pgrp;
-                row.tpgid = stable.tpgid;
-                row.tty_nr = stable.tty_dev;
-                row.nice = kp.nice.clamp(-128, 127) as i8;
+                row.uid = leader.uid;
+                row.pgrp = leader.pgrp;
+                row.tpgid = leader.tpgid;
+                row.tty_nr = leader.tty_nr;
+                row.nice = leader.nice;
                 set_native_priority(&mut row, Some(ti.priority), Availability::Available);
                 row.processor = -1;
                 row.nlwp = 1;
                 // A thread's identity files belong to its process.
-                row.cmdline = stable.cmdline.clone();
-                row.exe = stable.exe.clone();
-                row.cwd = stable.cwd.clone();
-                row.session = stable.session;
-                row.flags = row
-                    .flags
-                    .insert(RowFlags::USERLAND_THREAD)
-                    .set(RowFlags::KERNEL_THREAD, stable.is_kernel_thread);
+                row.cmdline = leader.cmdline.clone();
+                row.exe = leader.exe.clone();
+                row.cwd = leader.cwd.clone();
+                row.session = leader.session;
+                row.flags = leader.flags.insert(RowFlags::USERLAND_THREAD);
 
                 // The name is the only per-thread text macOS gives us. Fall back
                 // to the process name so a row is never blank; 46% of threads on
                 // this machine are unnamed.
                 if ti.name_str().is_empty() {
-                    let _ = row.comm.try_push_str(&kp.comm_str());
+                    row.comm = leader.comm;
                 } else {
                     let _ = row.comm.try_push_str(ti.name_str());
                 }
@@ -375,41 +355,13 @@ impl Sampler {
                     _ => b'S',
                 };
 
-                // Same wall-clock formula as the process rows: `proc_threadinfo`
-                // reports nanoseconds, so a tick delta would be meaningless.
-                if interval_secs > 0.0 {
-                    if let Some(p) = prev {
-                        if p.start_usec == start_usec && cpu_ns >= p.cpu_ns {
-                            let delta = (cpu_ns - p.cpu_ns) as f64;
-                            let pct = delta / (interval_secs * 1e9) * 100.0;
-                            row.percent_cpu = (pct as f32).min(self.cpu_count as f32 * 100.0);
-                            row.availability.set(Metric::Cpu, Availability::Available);
-                        }
-                    }
-                }
+                set_thread_cpu(&mut row, prev, cpu_ns, interval_secs * 1e9, self.cpu_count);
 
-                // Threads share the process's address space, so the process's
-                // resident size is the only per-thread figure that exists; this
-                // matches what Linux reports from `task/<tid>/stat`.
-                let (res, virt, elapsed, availability) = mem_of.get(&pid).copied().unwrap_or((
-                    0,
-                    0,
-                    0,
-                    MetricAvailability::all(Availability::ReadError),
-                ));
-                row.availability.inherit_memory(&availability);
-                if mem_total == 0 {
-                    row.availability
-                        .set(Metric::Memory, Availability::ReadError);
-                }
-                row.res = res;
-                row.virt = virt;
-                row.elapsed = elapsed;
-                row.percent_mem = if mem_total > 0 {
-                    row.res as f32 * 100.0 / mem_total as f32
-                } else {
-                    0.0
-                };
+                row.availability.inherit_memory(&leader.availability);
+                row.res = leader.res;
+                row.virt = leader.virt;
+                row.elapsed = leader.elapsed;
+                row.percent_mem = leader.percent_mem;
                 next_prev.insert((pid, handle), PrevThread { start_usec, cpu_ns });
                 out.push(row);
             }
@@ -425,25 +377,26 @@ impl Sampler {
         interval_secs: f64,
         now_secs: u64,
         mem_total: u64,
+        mut combined: impl FnMut(Pid) -> Option<scan::TaskAllInfo>,
+        mut task_only: impl FnMut(Pid) -> std::io::Result<scan::TaskInfo>,
     ) -> (Vec<Row>, TaskStats) {
         let mut out = Vec::with_capacity(procs.len());
         let mut next_prev = HashMap::with_capacity(procs.len());
         let mut tasks = TaskStats::default();
+        let sampled_at = Instant::now();
 
         for kp in procs {
             let pid = kp.pid;
 
-            // The BSD facts arrive with the process list, so a row always exists
-            // even for processes we cannot inspect. Only the task counters
-            // (CPU time, memory, threads) need the extra call.
-            let bsd_details = scan::task_all_info(pid);
-            let task_result = scan::task_info_checked(pid);
+            let (details, task_result) = match combined(pid) {
+                Some(all) => (Some(all.bsd), Ok(all.task)),
+                None => (None, task_only(pid)),
+            };
             let task_status = task_result
                 .as_ref()
                 .map_or_else(Availability::from_error, |_| Availability::Available);
             let ti = task_result.ok();
             count_task(&mut tasks, ti, self.cpu_count);
-            let details = bsd_details.map(|all| all.bsd).unwrap_or_default();
 
             let start_usec = kp
                 .start_sec
@@ -466,17 +419,6 @@ impl Sampler {
             }
             row.starttime = start_usec;
             row.ppid = kp.ppid;
-            // PGRP, TPGID, and the session id all come from the per-process
-            // `proc_bsdinfo` call rather than the `KERN_PROC_ALL` record, which
-            // carries only the fields `kinfo` decodes by offset. Unreadable
-            // processes keep the defaults, and the columns render `-`.
-            row.pgrp = details.pgrp;
-            row.tpgid = details.tpgid;
-            row.tty_nr = details.tty_dev;
-            // SAFETY: `getsid` only reads kernel state for a pid. `-1` (`EPERM`
-            // for another user's process) becomes `0` = unknown.
-            let sid = unsafe { libc::getsid(pid as libc::pid_t) };
-            row.session = if sid > 0 { sid as u32 } else { 0 };
             row.uid = kp.uid;
             row.nice = kp.nice.clamp(-128, 127) as i8;
             set_native_priority(&mut row, ti.map(|t| t.priority), task_status);
@@ -515,8 +457,7 @@ impl Sampler {
             }
             row.processor = -1;
 
-            // CPU% needs wall-clock time here, not tick deltas: proc_taskinfo
-            // reports nanoseconds. Mirrors darwin/DarwinProcess.c.
+            // Both libproc task queries return Mach ticks, converted above.
             if same_process && interval_secs > 0.0 {
                 if let Some(p) = prev {
                     if p.readable && cpu_ns >= p.cpu_ns {
@@ -553,23 +494,7 @@ impl Sampler {
             // `start_sec` is an absolute Unix timestamp; uptime is a duration.
             row.elapsed = now_secs.saturating_sub(kp.start_sec);
 
-            // Identity data: expensive and immutable, so cached. Only fetched
-            // when the process is inspectable; otherwise the command name from
-            // the BSD info is all we get, and that is what htop shows too.
-            if ti.is_some() {
-                let stable = self.identity(pid, start_usec);
-                row.cmdline = stable.cmdline;
-                row.exe = stable.exe;
-                row.cwd = stable.cwd;
-                row.session = stable.session;
-                row.flags = row
-                    .flags
-                    .set(RowFlags::KERNEL_THREAD, stable.is_kernel_thread);
-                if stable.is_kernel_thread {
-                    row.flags = row.flags.insert(RowFlags::KERNEL_THREAD);
-                }
-            }
-
+            self.apply_identity(&mut row, details, ti.is_some(), sampled_at);
             out.push(row);
         }
 
@@ -577,44 +502,58 @@ impl Sampler {
         (out, tasks)
     }
 
-    /// Immutable per-process identity: exe path, command line, kernel-thread flag.
-    ///
-    /// The uid is *not* part of this: it comes from `KERN_PROC_ALL` on every scan
-    /// and needs no lookup. It used to be overwritten with `0` here, which made
-    /// every process show up as `root`.
-    fn identity(&mut self, pid: Pid, key: u64) -> Stable {
-        if let Some(hit) = self.cache.get(pid, key) {
-            return hit.clone();
+    fn apply_identity(
+        &mut self,
+        row: &mut Row,
+        details: Option<scan::KInfoProc>,
+        task_readable: bool,
+        sampled_at: Instant,
+    ) {
+        // A terminal's foreground process group can change between cache refreshes.
+        if let Some(bsd) = details {
+            row.pgrp = bsd.pgrp;
+            row.tpgid = bsd.tpgid;
+            row.tty_nr = bsd.tty_dev;
+        }
+        let pid = row.pid;
+        if !task_readable {
+            row.session = scan::session_id(pid);
+            return;
         }
 
-        let mut stable = Stable {
-            exe: scan::exe_path(pid).map(Arc::from),
-            cwd: scan::cwd_path(pid).map(Arc::from),
-            ..Stable::default()
+        let stable = match self.cache.get_at(pid, row.starttime, sampled_at) {
+            Some(hit) => hit.clone(),
+            None => {
+                let fresh = read_identity(pid);
+                self.cache.insert(pid, row.starttime, fresh.clone());
+                fresh
+            }
         };
-        // `proc_bsdinfo` has no session id, and the `kinfo_proc` field that does
-        // is not among the offsets this build decodes. `getsid(2)` asks the kernel
-        // directly; it returns `-1`/`EPERM` for another user's process, which is
-        // recorded as `0` = unknown rather than guessed at.
-        // SAFETY: `getsid` only reads kernel state for a pid.
-        let sid = unsafe { libc::getsid(pid as libc::pid_t) };
-        stable.session = if sid > 0 { sid as u32 } else { 0 };
-        // Cached from the same `proc_bsdinfo` call the caller already made; the
-        // thread pass reuses it rather than calling `proc_pidinfo` once per thread
-        // for two integers.
-        if let Some(all) = scan::task_all_info(pid) {
-            stable.pgrp = all.bsd.pgrp;
-            stable.tpgid = all.bsd.tpgid;
-            stable.tty_dev = all.bsd.tty_dev;
-        }
-        stable.cmdline = scan::procargs2(pid)
-            .and_then(|raw| parse::parse_procargs2(&raw))
-            .filter(|s| !s.is_empty())
-            .map(Arc::from);
-        stable.is_kernel_thread = stable.cmdline.is_none() && stable.exe.is_none();
+        row.cmdline = stable.cmdline;
+        row.exe = stable.exe;
+        row.cwd = stable.cwd;
+        row.session = stable.session;
+        row.flags = row
+            .flags
+            .set(RowFlags::KERNEL_THREAD, stable.is_kernel_thread);
+    }
+}
 
-        self.cache.insert(pid, key, stable.clone());
-        stable
+fn read_identity(pid: Pid) -> Stable {
+    #[cfg(test)]
+    scan::queries::record(pid, |q| q.refresh += 1);
+    let exe = scan::exe_path(pid).map(Arc::from);
+    let cmdline = scan::procargs2(pid)
+        .and_then(|raw| parse::parse_procargs2(&raw))
+        .filter(|s| !s.is_empty())
+        .map(Arc::from);
+    Stable {
+        is_kernel_thread: cmdline.is_none() && exe.is_none(),
+        exe,
+        cmdline,
+        cwd: scan::cwd_path(pid).map(Arc::from),
+        session: scan::session_id(pid),
+        ..Stable::default()
     }
 }
 
@@ -641,6 +580,210 @@ fn count_task(stats: &mut TaskStats, task: Option<scan::TaskInfo>, cpu_count: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_query_counts_per_sample() {
+        scan::queries::take();
+        for threads in [false, true] {
+            let mut sampler = Sampler::new();
+            sampler.set_scan_options(crate::ScanOptions::none().with_threads(threads));
+            for pass in ["cold", "warm"] {
+                let (snapshot, rows) = sampler.sample();
+                let calls = scan::queries::take();
+                let n = rows.iter().filter(|r| !r.is_thread).count();
+                assert!(n > 0);
+                assert_eq!(n, snapshot.tasks.total);
+                assert_eq!(calls.len(), n);
+                let mut totals = scan::queries::Counts::default();
+                for row in rows.iter().filter(|r| !r.is_thread) {
+                    let q = &calls[&row.pid];
+                    assert_eq!(q.combined, 1, "PID {}", row.pid);
+                    assert_eq!(q.task_only, q.incomplete, "PID {}", row.pid);
+                    assert!(q.refresh <= 1 && q.session <= 1);
+                    if row.pid != 0 && row.availability.get(Metric::Time).is_available() {
+                        assert_eq!(q.session, q.refresh);
+                    }
+                    totals.combined += q.combined;
+                    totals.incomplete += q.incomplete;
+                    totals.task_only += q.task_only;
+                    totals.session += q.session;
+                    totals.refresh += q.refresh;
+                }
+                println!(
+                    "{pass} threads={threads} processes={n} thread_rows={} {totals:?}",
+                    rows.len() - n
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_task_queries_count_each_process_once_and_preserve_errors() {
+        let mut sampler = Sampler::new();
+        sampler.cpu_count = 4;
+        let mut procs = [0, 21, 22].map(|pid| crate::darwin::kinfo::RawProc {
+            pid,
+            uid: 501,
+            nice: 3,
+            ..Default::default()
+        });
+        procs[0].comm[..11].copy_from_slice(b"kernel_task");
+        for pid in [21, 22] {
+            sampler.cache.insert(pid, 0, Stable::default());
+        }
+        let mut combined = Vec::new();
+        let mut fallback = Vec::new();
+        let (rows, tasks) = sampler.read_rows(
+            &procs,
+            1.0,
+            0,
+            1024,
+            |pid| {
+                combined.push(pid);
+                (pid == 21).then_some(scan::TaskAllInfo {
+                    bsd: scan::KInfoProc {
+                        pgrp: 20,
+                        ..Default::default()
+                    },
+                    task: scan::TaskInfo {
+                        threads: 6,
+                        running_threads: 3,
+                        priority: 31,
+                        resident_size: 512,
+                        user_ns: 10_000_000,
+                        ..Default::default()
+                    },
+                })
+            },
+            |pid| {
+                fallback.push(pid);
+                if pid == 0 {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(scan::TaskInfo {
+                    threads: 4,
+                    running_threads: 2,
+                    priority: 35,
+                    resident_size: 256,
+                    system_ns: 10_000_000,
+                    ..Default::default()
+                })
+            },
+        );
+        assert_eq!(combined, [0, 21, 22]);
+        assert_eq!(fallback, [0, 22]);
+        assert_eq!(
+            (
+                tasks.total,
+                tasks.threads,
+                tasks.running,
+                tasks.kernel_threads
+            ),
+            (3, 10, 4, 0)
+        );
+        assert_eq!((rows[0].pid, rows[0].uid, rows[0].nice), (0, 501, 3));
+        assert_eq!(rows[0].comm.as_str(), "kernel_task");
+        for metric in [Metric::Cpu, Metric::Rss, Metric::Priority, Metric::Threads] {
+            assert_eq!(
+                rows[0].availability.get(metric),
+                Availability::PermissionDenied
+            );
+        }
+        assert_eq!(rows[1].pgrp, 20);
+        assert_eq!(
+            (rows[1].nlwp, rows[1].priority, rows[1].percent_mem),
+            (6, 31, 50.0)
+        );
+        assert_eq!(
+            (rows[2].nlwp, rows[2].priority, rows[2].percent_mem),
+            (4, 35, 25.0)
+        );
+        for row in &rows[1..] {
+            assert_eq!(row.uid, 501);
+            assert_eq!(
+                row.time_ticks,
+                units::mach_ticks_to_nanos(10_000_000) / 10_000_000
+            );
+            assert_eq!(
+                row.availability.get(Metric::Priority),
+                Availability::Available
+            );
+        }
+    }
+
+    #[test]
+    fn cached_paths_keep_live_terminal_details_and_refresh_once_per_incarnation() {
+        use std::time::Duration;
+        let pid = std::process::id();
+        let mut sampler = Sampler::new();
+        scan::queries::take();
+        let mut sample = |starttime, group, readable, at| {
+            let mut row = Row::new(pid);
+            row.starttime = starttime;
+            let details = scan::KInfoProc {
+                pgrp: group,
+                tpgid: i64::from(group) + 1,
+                tty_dev: i64::from(group) + 2,
+                ..Default::default()
+            };
+            sampler.apply_identity(&mut row, Some(details), readable, at);
+            let q = scan::queries::take().remove(&pid).unwrap_or_default();
+            assert_eq!(q.combined + q.task_only, 0);
+            (row, (q.refresh, q.session))
+        };
+        let (first, cold) = sample(1, 20, true, Instant::now());
+        assert_eq!(cold, (1, 1));
+        let (hit, warm) = sample(1, 30, true, Instant::now());
+        assert_eq!(warm, (0, 0));
+        assert!(Arc::ptr_eq(
+            first.exe.as_ref().unwrap(),
+            hit.exe.as_ref().unwrap()
+        ));
+        assert_eq!(first.session, hit.session);
+        assert_eq!((hit.pgrp, hit.tpgid, hit.tty_nr), (30, 31, 32));
+        let (denied, calls) = sample(1, 30, false, Instant::now());
+        assert_eq!(calls, (0, 1));
+        assert!(denied.exe.is_none() && denied.cmdline.is_none() && denied.cwd.is_none());
+        let expired = Instant::now() + Duration::from_secs(30);
+        assert_eq!(sample(1, 40, true, expired).1, (1, 1));
+        assert_eq!(sample(2, 50, true, Instant::now()).1, (1, 1));
+    }
+
+    #[test]
+    fn thread_sampling_toggle_resets_only_thread_history() {
+        let mut sampler = Sampler::new();
+        let enabled = crate::ScanOptions::none().with_threads(true);
+        sampler.set_scan_options(enabled);
+        let at = Instant::now();
+        sampler.prev_at = Some(at);
+        sampler.prev_rows.insert(
+            7,
+            PrevRow {
+                start_usec: 10,
+                cpu_ns: 500,
+                readable: true,
+            },
+        );
+        sampler.prev_threads.insert(
+            (7, 42),
+            PrevThread {
+                start_usec: 10,
+                cpu_ns: 250,
+            },
+        );
+
+        sampler.set_scan_options(enabled);
+        assert_eq!(sampler.prev_threads.len(), 1);
+        for _ in 0..2 {
+            sampler.set_scan_options(crate::ScanOptions::none());
+            assert!(sampler.prev_threads.is_empty());
+        }
+        sampler.set_scan_options(enabled);
+        assert!(sampler.prev_threads.is_empty());
+        assert_eq!(sampler.prev_at, Some(at));
+        assert_eq!(sampler.prev_rows[&7].cpu_ns, 500);
+        assert!(sampler.prev_rows[&7].readable);
+    }
 
     #[test]
     fn thread_identity_is_unique_per_pid_and_handle() {
@@ -713,7 +856,14 @@ mod tests {
             ..Default::default()
         };
         let mut sampler = Sampler::new();
-        let (rows, stats) = sampler.read_rows(&[proc], 0.0, 0, 0);
+        let (rows, stats) = sampler.read_rows(
+            &[proc],
+            0.0,
+            0,
+            0,
+            scan::task_all_info,
+            scan::task_info_checked,
+        );
         assert_eq!(stats.total, 1);
         assert_eq!(stats.threads, 0);
         assert_eq!(stats.running, 0);

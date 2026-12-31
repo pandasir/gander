@@ -138,27 +138,18 @@ fn labelled_bar(
     );
 }
 
-// ---------------------------------------------------------------------------
-// Memory
-// ---------------------------------------------------------------------------
-
-/// A memory meter that keeps the whole breakdown, not just used/total.
-///
-/// The bar is drawn from the platform's memory-class list, so the bar and the
-/// `used/total` label cannot disagree — the previous hand-rolled formula did
-/// exactly that (`docs/PORTABILITY.md`).
-
 mod io;
 mod memory;
 mod system;
 
-pub use io::{DiskIOMeter, NetworkMeter, ThroughputMeter, UptimeMeter};
-pub use memory::{HugePagesMeter, MemoryMeter, SwapMeter, ZramMeter, ZswapMeter};
-pub use system::{ClockMeter, DateMeter, HostnameMeter, LoadMeter, PsiMeter, TasksMeter};
 #[cfg(test)]
 use io::rate_text;
-#[cfg(test)]
-use system::task_summary;
+pub use io::{DiskIOMeter, NetworkMeter, ThroughputKind, ThroughputMeter, UptimeMeter};
+pub use memory::{HugePagesMeter, MemoryMeter, SwapMeter, ZramMeter, ZswapMeter};
+pub use system::{
+    task_summary, task_summary_medium, ClockMeter, DateMeter, HostnameMeter, LoadMeter, PsiMeter,
+    TasksMeter,
+};
 
 /// A blank spacer meter, used to align header rows.
 pub struct BlankMeter;

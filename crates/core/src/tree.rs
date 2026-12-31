@@ -13,15 +13,10 @@ use crate::Pid;
 /// Returns the row indices in depth-first display order. The input slice is not
 /// reordered; only the tree metadata on each row is updated.
 ///
-/// Thread rows are nested under their process rather than looked up through
-/// `ppid`. They carry their leader's pid in `tgid`, and several threads share it,
-/// so the generic `by_pid` map (which is keyed by `pid`) cannot express the
-/// relation: a thread's `pid` is its tid, not its leader's. Handling them
-/// separately is what keeps the two namespaces from colliding.
+/// Thread rows nest under their leader via `tgid`. Linux puts the TID in the
+/// thread's `pid` field, while macOS and FreeBSD share the leader's PID.
 pub fn build(rows: &mut [Row]) -> Vec<usize> {
-    // Only process rows take part in the parent map. A thread's `pid` is a tid,
-    // which can coincidentally equal an unrelated process's pid; letting it into
-    // `by_pid` would silently re-parent that process.
+    // A thread sharing a PID would overwrite the process entry in the parent map.
     let mut by_pid: HashMap<Pid, usize> = HashMap::with_capacity(rows.len());
     for (idx, row) in rows.iter().enumerate() {
         if !row.is_thread {
@@ -110,28 +105,34 @@ fn walk(
     }
 }
 
-/// All pids in the subtree rooted at `pid`, including `pid` itself.
+/// PIDs of the sampled process and its descendant processes, root first.
 pub fn subtree(rows: &[Row], pid: Pid) -> Vec<Pid> {
-    let mut by_pid: HashMap<Pid, usize> = HashMap::with_capacity(rows.len());
-    for (idx, row) in rows.iter().enumerate() {
-        by_pid.insert(row.pid, idx);
-    }
+    subtree_rows(rows, pid)
+        .into_iter()
+        .map(|row| row.pid)
+        .collect()
+}
+
+/// Return process rows in root-first order so callers retain each start time.
+/// A missing process root yields no rows, even if some threads share its PID.
+pub fn subtree_rows(rows: &[Row], pid: Pid) -> Vec<&Row> {
+    let mut unvisited = HashMap::new();
     let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
-    for row in rows {
-        if by_pid.contains_key(&row.ppid) {
+    for row in rows.iter().filter(|row| !row.is_thread) {
+        unvisited.insert(row.pid, row);
+        if row.pid != row.ppid {
             children.entry(row.ppid).or_default().push(row.pid);
         }
     }
 
     let mut out = Vec::new();
     let mut stack = vec![pid];
-    let mut guard = 0usize;
     while let Some(p) = stack.pop() {
-        out.push(p);
-        guard += 1;
-        if guard > rows.len() + 1 {
-            break; // defensive: cycle
-        }
+        // A cycle ends this edge only. Other branches on the stack still matter.
+        let Some(row) = unvisited.remove(&p) else {
+            continue;
+        };
+        out.push(row);
         if let Some(kids) = children.get(&p) {
             stack.extend(kids.iter().copied());
         }
@@ -207,6 +208,48 @@ mod tests {
         r
     }
 
+    #[test]
+    fn subtree_uses_only_process_edges_in_either_sample_order() {
+        let mut rows = [
+            row(10, 1),
+            row(11, 10),
+            row(12, 10),
+            row(13, 11),
+            row(14, 9001),
+            thread_row(9001, 10, 9001),
+            thread_row(10, 10, 101),
+            thread_row(10, 10, 102),
+        ];
+        for _ in 0..2 {
+            let mut pids = subtree(&rows, 10);
+            pids.sort_unstable();
+            assert_eq!(pids, [10, 11, 12, 13]);
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn subtree_requires_a_sampled_process_root() {
+        let rows = [
+            thread_row(10, 10, 101),
+            thread_row(9001, 10, 9001),
+            row(11, 10),
+        ];
+        assert!(subtree(&rows, 10).is_empty());
+        assert!(subtree(&rows, 9001).is_empty());
+    }
+
+    #[test]
+    fn subtree_visits_each_branch_once_despite_cycles() {
+        let mut rows = [row(10, 10), row(11, 10), row(12, 10), row(13, 12)];
+        for parent in [10, 12] {
+            rows[0].ppid = parent;
+            let mut pids = subtree(&rows, 10);
+            pids.sort_unstable();
+            assert_eq!(pids, [10, 11, 12, 13]);
+        }
+    }
+
     /// A thread nests under its leader even though `by_pid` is keyed by `pid`.
     #[test]
     fn threads_nest_under_their_leader() {
@@ -220,7 +263,10 @@ mod tests {
             .iter()
             .position(|&i| rows[i].is_thread)
             .expect("thread present");
-        assert_eq!(rows[order[thread_pos]].depth, 1, "one level under the leader");
+        assert_eq!(
+            rows[order[thread_pos]].depth, 1,
+            "one level under the leader"
+        );
     }
 
     /// A thread whose pid collides with an unrelated process must not re-parent it.

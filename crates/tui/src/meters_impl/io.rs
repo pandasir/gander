@@ -1,6 +1,29 @@
 use super::*;
-use super::system::ThroughputKind;
 
+/// Which counters a [`ThroughputMeter`] reports.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ThroughputKind {
+    Net,
+    Disk,
+}
+
+/// Two-direction throughput meter, shared by `NetworkIO` and `DiskIO`.
+///
+/// # Why this is a rate and not a counter
+///
+/// The kernel exposes cumulative byte counters. A meter showing `1.9 GB` would
+/// answer "how much has this machine ever transferred", which nobody asks; the
+/// question is "what is it doing now". So the sampler keeps the previous
+/// counters and this meter renders the delta over the measured interval.
+///
+/// The bar is scaled against a *moving* ceiling rather than a fixed one: a 1
+/// Gbit link and a 100 Mbit link differ by an order of magnitude, and a bar
+/// pinned to 1 Gbit would show an idle-looking sliver on the slower one. The
+/// ceiling is the largest combined rate seen so far, so the bar is comparable
+/// across ticks and still readable at any link speed.
+///
+/// Text mode names both directions, because "3.2 M/s" alone does not say whether
+/// that is a download or a backup.
 pub struct ThroughputMeter {
     label: &'static str,
     inbound: &'static str,
@@ -284,7 +307,3 @@ simple_meter!(
         );
     }
 );
-
-// ---------------------------------------------------------------------------
-// Tasks
-// ---------------------------------------------------------------------------

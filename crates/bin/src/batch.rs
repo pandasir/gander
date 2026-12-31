@@ -6,7 +6,7 @@
 
 use gander_config::Config;
 use gander_core::row::{Field, Row};
-use gander_core::table::{Dir, Filter, Sort};
+use gander_core::table::{Filter, Sort};
 use gander_core::{format, PLATFORM_SUPPORTED};
 
 use crate::args::Batch;
@@ -19,15 +19,7 @@ pub fn run(config: &Config, batch: &Batch) -> std::process::ExitCode {
 
     let iterations = batch.iterations.unwrap_or(1).max(1);
 
-    // An unknown `--sort` field is an error, not a fallback.
-    //
-    // This used to be `.and_then(Field::from_name).unwrap_or(Field::PercentCpu)`,
-    // and the fallback never actually happened: `Sort`'s field is consumed by
-    // `compare_by`, whose `_` arm compares pids, so a misspelt field produced a
-    // pid-sorted list that looked deliberate. `--sort BOGUS` and `--sort M_PSS` on
-    // macOS gave byte-identical output, which meant a user could not tell a typo
-    // from a column their platform does not have. Saying so is the only useful
-    // answer: the caller asked for an order and did not get it.
+    // Validate the requested field before sampling so scripts can detect errors.
     let sort_field = match batch.sort.as_deref() {
         None => Field::PercentCpu,
         Some(name) => match Field::from_name(name) {
@@ -50,14 +42,7 @@ pub fn run(config: &Config, batch: &Batch) -> std::process::ExitCode {
             }
         },
     };
-    let sort = Sort {
-        field: sort_field,
-        dir: if sort_field.default_sort_desc() {
-            Dir::Desc
-        } else {
-            Dir::Asc
-        },
-    };
+    let sort = Sort::for_field(sort_field);
     let filter = batch.filter.as_deref().and_then(Filter::parse);
 
     let stdout = std::io::stdout();
@@ -174,16 +159,16 @@ fn sample_once(
 ) -> std::io::Result<Vec<Row>> {
     use gander_core::PlatformSampler as _;
     let (_snapshot, rows) = sampler.sample();
-    let mut order: Vec<usize> = if let Some(f) = filter {
-        (0..rows.len()).filter(|&i| f.matches(&rows[i])).collect()
-    } else {
-        (0..rows.len()).collect()
-    };
+    Ok(ordered_rows(rows, sort, filter))
+}
+
+fn ordered_rows(rows: Vec<Row>, sort: Sort, filter: Option<&Filter>) -> Vec<Row> {
+    let mut order = gander_core::table::apply_filter(&rows, filter);
     gander_core::table::sort_order(&rows, &mut order, sort);
 
     // Move rows out in sorted order without reordering the source vector.
     let mut slots: Vec<Option<Row>> = rows.into_iter().map(Some).collect();
-    Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
 /// Placeholder for targets without a backend; batch mode is rejected earlier.
@@ -346,6 +331,84 @@ mod tests {
             let encoded = serde_json::to_string(input).unwrap();
             assert_eq!(serde_json::from_str::<String>(&encoded).unwrap(), input);
         }
+    }
+
+    #[test]
+    fn state_sort_precedes_the_batch_limit() {
+        let args = crate::args::Args::parse(
+            ["--json", "--sort", "STATE", "--limit", "1"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap()
+        .unwrap();
+        let field = args
+            .batch
+            .sort
+            .as_deref()
+            .and_then(Field::from_name)
+            .unwrap();
+        let mut sleeping = row(1, "sleeping", 0.0);
+        sleeping.state = b'S';
+        let rows = ordered_rows(
+            vec![sleeping, row(3, "b", 0.0), row(2, "a", 0.0)],
+            Sort::for_field(field),
+            None,
+        );
+        let mut out = Vec::new();
+        write_json(&mut out, &rows, args.batch.limit, &Config::default()).unwrap();
+        let result: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0]["pid"], 2);
+    }
+
+    #[test]
+    fn task_cpu_matches_across_tui_text_and_json() {
+        use gander_core::metrics::{Availability, Metric};
+        use gander_core::system::{CpuTimes, SystemSnapshot};
+
+        let snapshot = SystemSnapshot {
+            cpu: vec![CpuTimes::default(); 3],
+            cpu_delta: vec![CpuTimes {
+                guest: 100,
+                idle: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut task = row(1, "worker", 0.0);
+        task.is_thread = true;
+        task.ticks.proc = 100;
+        gander_core::table::derive_cpu(std::slice::from_mut(&mut task), &snapshot);
+        let mut users = gander_core::users::Users::new();
+        let mut warming = task.clone();
+        warming.percent_cpu = 0.0;
+        warming
+            .availability
+            .set(Metric::Cpu, Availability::WarmingUp);
+        let mut idle = task.clone();
+        idle.percent_cpu = 0.0;
+        let rows = [task, warming, idle];
+        let mut text = Vec::new();
+        let mut json = Vec::new();
+        write_text(&mut text, &rows, None, 100).unwrap();
+        write_json(&mut json, &rows, None, &Config::default()).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        let json: Vec<serde_json::Value> = serde_json::from_slice(&json).unwrap();
+        for (i, expected) in ["100.0", "-", "0.0"].into_iter().enumerate() {
+            let tui =
+                gander_tui::app::render_field(&rows[i], Field::PercentCpu, &snapshot, &mut users);
+            assert_eq!(tui, expected);
+            assert_eq!(
+                text.lines().nth(i + 1).unwrap().split_whitespace().nth(1),
+                Some(expected)
+            );
+        }
+        assert_eq!(json[0]["cpu_percent"], 100.0);
+        assert!(json[1]["cpu_percent"].is_null());
+        assert_eq!(json[1]["availability"]["cpu_percent"], "warming_up");
+        assert_eq!(json[2]["cpu_percent"], 0.0);
+        assert_eq!(json[2]["availability"]["cpu_percent"], "available");
     }
 
     #[test]

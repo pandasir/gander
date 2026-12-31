@@ -82,10 +82,9 @@ mod platform {
     ///
     /// `smaps_rollup` makes the kernel walk every VMA of the process and `fdinfo`
     /// costs a directory walk per process; together they dwarf the rest of a scan.
-    /// The columns that need them are chosen in the setup screen, on the UI thread,
-    /// so the decision has to cross the thread boundary. It is stored in an
-    /// `AtomicU64` so threads, smaps, GPU and delay accounting are published as
-    /// one value; the sampler can never observe a half-updated combination.
+    /// The UI thread derives these settings from the active columns and sort key.
+    /// A single `AtomicU64` publishes thread, smaps, GPU and delay accounting
+    /// settings together so the sampler always observes a complete update.
     type OptionsSlot = Arc<AtomicU64>;
 
     /// Run the application until the user quits.
@@ -105,12 +104,13 @@ mod platform {
         let slot: Slot = Arc::new(ArcSwap::from_pointee(None));
 
         // Prime the first sample synchronously so the very first frame has data.
-        sampler.set_scan_options(app.scan_options());
+        let initial_options = app.scan_options();
+        sampler.set_scan_options(initial_options);
         let mut rows = Vec::with_capacity(256);
         let snapshot = gander_core::PlatformSampler::sample_into(&mut sampler, &mut rows);
         app.apply_sample(snapshot, rows);
 
-        let options = Arc::new(AtomicU64::new(encode_options(app.scan_options())));
+        let options = Arc::new(AtomicU64::new(encode_options(initial_options)));
         let delay_ms = Arc::new(AtomicU64::new(clamp_delay_ms(app.config.delay_ms)));
         let mut terminal = init_terminal()?;
         let (sender, receiver) = mpsc::channel();
@@ -339,6 +339,7 @@ mod platform {
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
                     app.click_header(mouse.column, mouse.row);
+                    publish_settings(app, options, delay_ms);
                     redraw.invalidate();
                 }
                 _ => {}
@@ -580,6 +581,142 @@ mod platform {
         fn every_scan_option_round_trips() {
             for bits in 0..16 {
                 assert_eq!(encode_options(decode_options(bits)), bits);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        mod linux_sort_tests {
+            use super::*;
+            use gander_core::{row::Field, ScanOptions};
+            use ratatui::backend::TestBackend;
+            use ratatui::crossterm::event::MouseEvent;
+            use std::fs;
+
+            fn input(app: &mut App, options: &OptionsSlot, event: Event) {
+                let slot = Arc::new(ArcSwap::from_pointee(None));
+                let delay = Arc::new(AtomicU64::new(app.config.delay_ms));
+                let quit = dispatch_event(
+                    RuntimeEvent::Input(Ok(event)),
+                    app,
+                    &slot,
+                    options,
+                    &delay,
+                    &mut Redraw::default(),
+                )
+                .unwrap();
+                assert!(!quit);
+            }
+
+            fn key(code: KeyCode) -> Event {
+                Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+            }
+
+            #[test]
+            fn restored_and_switched_tabs_combine_columns_with_hidden_sort_keys() {
+                let mut config = gander_config::Config::default();
+                config.tabs[0].sort.field = "GPU_TIME".into();
+                config.tabs[1].sort.field = "IOD%".into();
+                config.tabs[1].columns.insert(1, "M_PRIVATE".into());
+                let mut app = App::new(config);
+                let options = Arc::new(AtomicU64::new(encode_options(app.scan_options())));
+                let published = || decode_options(options.load(Ordering::Relaxed));
+                let gpu_only = ScanOptions::none().with_gpu(true);
+                assert_eq!(published(), gpu_only);
+                assert!(app.wants_gpu_fdinfo());
+
+                input(&mut app, &options, key(KeyCode::Tab));
+                assert_eq!(
+                    published(),
+                    ScanOptions::none().with_smaps(true).with_delayacct(true)
+                );
+                assert!(app.wants_delayacct());
+                input(&mut app, &options, key(KeyCode::Tab));
+                assert_eq!(published(), ScanOptions::none());
+                input(&mut app, &options, key(KeyCode::Tab));
+                assert_eq!(published(), gpu_only);
+            }
+
+            #[test]
+            fn hidden_pss_sort_reads_offscreen_rows_until_a_header_click() {
+                struct ProcDir(std::path::PathBuf);
+                impl Drop for ProcDir {
+                    fn drop(&mut self) {
+                        let _ = fs::remove_dir_all(&self.0);
+                    }
+                }
+
+                let path = std::env::temp_dir().join(format!("gander-sort-{}", std::process::id()));
+                fs::create_dir(&path).unwrap();
+                let root = ProcDir(path);
+                for pid in 1..=6 {
+                    let dir = root.0.join(pid.to_string());
+                    fs::create_dir(&dir).unwrap();
+                    let stat = format!(
+                        "{pid} (worker) S 1 1 1 0 -1 0 0 0 0 0 1 0 0 0 20 0 1 0 100 4096 1"
+                    );
+                    fs::write(dir.join("stat"), stat).unwrap();
+                    fs::write(dir.join("smaps_rollup"), format!("Pss: {pid} kB")).unwrap();
+                }
+                let mut sampler = gander_core::Sampler::new(&root.0);
+                let mut app = App::new(gander_config::Config::default());
+                let columns = app.columns();
+                assert!(!columns.contains(&Field::Pss));
+                let options = Arc::new(AtomicU64::new(encode_options(app.scan_options())));
+                let published = || decode_options(options.load(Ordering::Relaxed));
+                let (snapshot, rows) = sampler.sample();
+                assert!(rows.iter().all(|row| row.pss.is_none()));
+                app.apply_sample(snapshot, rows);
+                let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+                terminal.draw(|frame| app.draw(frame)).unwrap();
+                assert!(app.viewport > 0 && app.offset + app.viewport <= 5);
+                assert_eq!(app.table.row_at(5).unwrap().pid, 6);
+                let selected = app.table.row_at(app.selected).unwrap().pid;
+
+                let pick = |app: &mut App, field, confirm| {
+                    input(app, &options, key(KeyCode::F(6)));
+                    input(app, &options, key(KeyCode::Home));
+                    for _ in 0..Field::all().position(|f| f == field).unwrap() {
+                        input(app, &options, key(KeyCode::Down));
+                    }
+                    input(app, &options, key(confirm));
+                };
+                pick(&mut app, Field::Pss, KeyCode::Enter);
+                assert_eq!(published(), ScanOptions::none().with_smaps(true));
+                assert!(app.wants_smaps_rollup());
+                pick(&mut app, Field::GpuTime, KeyCode::Esc);
+                assert_eq!(app.table.sort.field, Field::Pss);
+                assert_eq!(published(), ScanOptions::none().with_smaps(true));
+                assert_eq!(app.columns(), columns);
+
+                let saved = root.0.join("config.toml");
+                gander_config::save(&app.config, &saved).unwrap();
+                let restored = App::new(gander_config::load(&saved).unwrap());
+                assert_eq!(restored.table.sort.field, Field::Pss);
+                assert_eq!(restored.scan_options(), published());
+
+                sampler.set_scan_options(published());
+                let (snapshot, rows) = sampler.sample();
+                assert!(rows.iter().all(|row| row.pss.is_some()));
+                app.apply_sample(snapshot, rows);
+                assert_eq!(app.table.row_at(0).unwrap().pid, 6);
+                assert_eq!(app.table.row_at(app.selected).unwrap().pid, selected);
+
+                terminal.draw(|frame| app.draw(frame)).unwrap();
+                let buffer = terminal.backend().buffer();
+                let header: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, 1)].symbol())
+                    .collect();
+                let click = MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: header.find("CPU%").expect("visible CPU header") as u16,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                };
+                input(&mut app, &options, Event::Mouse(click));
+                assert_eq!(app.table.sort.field, Field::PercentCpu);
+                assert_eq!(published(), ScanOptions::none());
+                sampler.set_scan_options(published());
+                assert!(sampler.sample().1.iter().all(|row| row.pss.is_none()));
             }
         }
     }

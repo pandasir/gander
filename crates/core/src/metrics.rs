@@ -45,9 +45,13 @@ pub enum Metric {
     Time,
     Priority,
     Threads,
+    Processor,
+    SchedPolicy,
 }
 
 impl Metric {
+    const COUNT: usize = Self::SchedPolicy as usize + 1;
+
     pub const fn for_field(field: Field) -> Option<Self> {
         match field {
             Field::PercentCpu | Field::PercentNormCpu => Some(Self::Cpu),
@@ -57,17 +61,19 @@ impl Metric {
             Field::Time => Some(Self::Time),
             Field::Priority => Some(Self::Priority),
             Field::Nlwp => Some(Self::Threads),
+            Field::Processor => Some(Self::Processor),
+            Field::SchedPolicy => Some(Self::SchedPolicy),
             _ => None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct MetricAvailability([Availability; 7]);
+pub struct MetricAvailability([Availability; Metric::COUNT]);
 
 impl MetricAvailability {
     pub const fn all(status: Availability) -> Self {
-        Self([status; 7])
+        Self([status; Metric::COUNT])
     }
 
     pub fn get(&self, metric: Metric) -> Availability {

@@ -21,7 +21,11 @@
 
 #![cfg(target_os = "macos")]
 
-use gander_core::darwin::scan;
+use std::sync::Arc;
+
+use gander_core::darwin::{scan, system::thread_identity};
+use gander_core::metrics::{Availability, Metric};
+use gander_core::row::Row;
 use gander_core::PlatformSampler;
 
 /// A child process that reliably keeps several threads alive.
@@ -79,6 +83,44 @@ fn threads_are_off_by_default() {
     assert!(<gander_core::Sampler as PlatformSampler>::supports_threads());
 }
 
+fn assert_inherited_fields(thread: &Row, leader: &Row) {
+    assert_eq!(thread.tgid, leader.pid);
+    assert_eq!(thread.starttime, leader.starttime);
+    assert_eq!(thread.uid, leader.uid);
+    assert_eq!(thread.uid_known(), leader.uid_known());
+    assert_eq!(thread.nice, leader.nice);
+    assert_eq!(thread.session, leader.session);
+    assert_eq!(thread.pgrp, leader.pgrp);
+    assert_eq!(thread.tpgid, leader.tpgid);
+    assert_eq!(thread.tty_nr, leader.tty_nr);
+    assert_eq!(thread.elapsed, leader.elapsed);
+    assert_eq!(thread.res, leader.res);
+    assert_eq!(thread.virt, leader.virt);
+    assert_eq!(thread.percent_mem, leader.percent_mem);
+    for metric in [Metric::Memory, Metric::Rss, Metric::Virtual] {
+        assert_eq!(
+            thread.availability.get(metric),
+            leader.availability.get(metric)
+        );
+    }
+    for (field, inherited, source) in [
+        ("cmdline", &thread.cmdline, &leader.cmdline),
+        ("exe", &thread.exe, &leader.exe),
+        ("cwd", &thread.cwd, &leader.cwd),
+    ] {
+        let shared = match (inherited, source) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        assert!(
+            shared,
+            "thread of PID {} did not inherit {field}",
+            leader.pid
+        );
+    }
+}
+
 #[test]
 fn turning_threads_on_adds_thread_rows_with_a_leader() {
     let mut child = spawn_threaded();
@@ -101,7 +143,12 @@ fn turning_threads_on_adds_thread_rows_with_a_leader() {
         "a machine with threaded processes must report threads"
     );
 
-    // Every thread names a leader that is present as a process row.
+    // Compare the rows from one sample, including fields that can change mid-scan.
+    let leaders: std::collections::HashMap<_, _> = rows
+        .iter()
+        .filter(|row| !row.is_thread)
+        .map(|row| (row.pid, row))
+        .collect();
     for t in &threads {
         // A macOS thread has no pid of its own, so its `pid` is the leader's; what
         // distinguishes it is `thread_id`. The invariant that matters is that no
@@ -112,12 +159,8 @@ fn turning_threads_on_adds_thread_rows_with_a_leader() {
             "a macOS thread reports its leader's pid, like ps -M does"
         );
         assert!(t.thread_id.is_some(), "a thread row needs its own identity");
-        assert!(
-            rows.iter().any(|r| r.pid == t.tgid && !r.is_thread),
-            "thread {} has no leader {} in the same sample",
-            t.pid,
-            t.tgid
-        );
+        let owner = leaders.get(&t.tgid).expect("leader row in the same sample");
+        assert_inherited_fields(t, owner);
     }
 
     // Identities are unique across the whole table, including thread rows that
@@ -131,8 +174,14 @@ fn turning_threads_on_adds_thread_rows_with_a_leader() {
     // And the helper we spawned has threads of its own beyond the main one.
     if let Some(leader) = leader {
         if rows.iter().any(|r| r.pid == leader) {
-            let own = rows.iter().filter(|r| r.tgid == leader && r.is_thread).count();
-            assert!(own >= 1, "the threaded helper should have threads, saw {own}");
+            let own = rows
+                .iter()
+                .filter(|r| r.tgid == leader && r.is_thread)
+                .count();
+            assert!(
+                own >= 1,
+                "the threaded helper should have threads, saw {own}"
+            );
         }
     }
 }
@@ -156,17 +205,70 @@ fn thread_rows_carry_their_own_cpu_and_inherit_their_process_identity() {
         .find(|r| r.pid == thread.tgid && !r.is_thread)
         .expect("leader row");
 
-    assert_eq!(thread.uid, leader.uid, "uid comes from the process");
+    assert_inherited_fields(thread, leader);
     assert_eq!(thread.nlwp, 1, "a thread owns one task");
     assert!(thread.percent_cpu.is_finite() && thread.percent_cpu >= 0.0);
     assert!(
-        thread.flags.contains(gander_core::row::RowFlags::USERLAND_THREAD),
+        thread
+            .flags
+            .contains(gander_core::row::RowFlags::USERLAND_THREAD),
         "threads must be flagged so `H` can filter them"
     );
-    // Memory is per address space, so a thread reports its process's figure.
-    assert_eq!(thread.res, leader.res, "RSS belongs to the address space");
     // The name is either the thread's own or the process's, never blank.
     assert!(!thread.comm.is_empty(), "a thread row must have a name");
+}
+
+#[test]
+fn named_thread_keeps_its_native_fields_on_cold_and_cached_scans() {
+    const NAME: &str = "gander-row-probe";
+    std::thread::scope(|scope| {
+        let (ready, started) = std::sync::mpsc::sync_channel(0);
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::Builder::new()
+            .name(NAME.into())
+            .spawn_scoped(scope, move || {
+                ready.send(()).unwrap();
+                let _ = wait.recv();
+            })
+            .unwrap();
+        started.recv().unwrap();
+        let pid = std::process::id();
+        let mut native = scan::list_threads(pid)
+            .unwrap()
+            .into_iter()
+            .filter(|&handle| handle != 0)
+            .filter_map(|handle| scan::thread_info(pid, handle))
+            .find(|info| info.name_str() == NAME)
+            .expect("named worker is live");
+        let id = thread_identity(pid, native.handle);
+        let mut sampler = gander_core::Sampler::default();
+        sampler.set_scan_options(gander_core::ScanOptions::none().with_threads(true));
+        for status in [Availability::WarmingUp, Availability::Available] {
+            let (_, rows) = sampler.sample();
+            let after = scan::thread_info(pid, native.handle).unwrap();
+            let thread = rows.iter().find(|r| r.thread_id == Some(id)).unwrap();
+            let leader = rows.iter().find(|r| r.pid == pid && !r.is_thread).unwrap();
+            assert!(leader.exe.is_some());
+            assert_inherited_fields(thread, leader);
+            assert_eq!(thread.comm.as_str(), NAME);
+            assert_eq!(thread.nlwp, 1);
+            assert_eq!(thread.availability.get(Metric::Cpu), status);
+            assert_eq!(
+                thread.availability.get(Metric::Priority),
+                Availability::Available
+            );
+            // Scheduler priority can move. Only compare stable readings and
+            // bracket the cumulative time with the worker's native counters.
+            if native.priority == after.priority {
+                assert_eq!(thread.priority, native.priority.clamp(-128, 127) as i8);
+            }
+            let ticks =
+                |info: &scan::ThreadInfo| info.user_ns.saturating_add(info.system_ns) / 10_000_000;
+            assert!((ticks(&native)..=ticks(&after)).contains(&thread.time_ticks));
+            native = after;
+        }
+        drop(release);
+    });
 }
 
 #[test]
@@ -231,7 +333,8 @@ fn no_process_reports_more_thread_rows_than_it_has_threads() {
     for (pid, count) in thread_rows {
         // The current thread count, read after the sample so it can only have
         // grown past what the sampler saw.
-        let fresh = gander_core::darwin::scan::task_all_info(pid).map(|info| info.task.threads as i32);
+        let fresh =
+            gander_core::darwin::scan::task_all_info(pid).map(|info| info.task.threads as i32);
         let sampled = sampled_nlwp.get(&pid).copied().unwrap_or(0);
         let total = fresh.unwrap_or(sampled).max(sampled);
         assert!(
@@ -244,48 +347,54 @@ fn no_process_reports_more_thread_rows_than_it_has_threads() {
 
 #[test]
 fn thread_cpu_never_exceeds_the_process_total() {
-    // The main thread is excluded from the thread rows and is part of the
-    // process's CPU time, so the threads can only account for *less* than the
-    // process. This is what catches a duplicated leader: a single-threaded busy
-    // process would otherwise report its CPU% twice.
-    //
-    // The two figures are not sampled simultaneously. `read_rows` reads each
-    // process's total first, then `read_threads` reads the threads, so a busy
-    // process accumulates CPU between the two. The honest bound is therefore the
-    // process total *plus* what it could have burned in the interval, not a
-    // single equality.
+    use gander_core::darwin::units::mach_ticks_to_nanos;
+
     let mut s = gander_core::Sampler::default();
     PlatformSampler::set_scan_options(&mut s, gander_core::ScanOptions::none().with_threads(true));
-    s.sample();
-    let interval = std::time::Duration::from_millis(200);
-    std::thread::sleep(interval);
-    let (_snap, rows) = s.sample();
+    let (before, _) = s.sample();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let (after, rows) = s.sample();
+    let interval_ns = after.at.duration_since(before.at).as_secs_f64() * 1e9;
 
-    let mut proc_cpu: std::collections::HashMap<u32, f32> = Default::default();
-    let mut thr_cpu: std::collections::HashMap<u32, f32> = Default::default();
-    for r in &rows {
-        if r.is_thread {
-            *thr_cpu.entry(r.tgid).or_default() += r.percent_cpu;
-        } else {
-            proc_cpu.insert(r.pid, r.percent_cpu);
-        }
+    let mut thread_totals = std::collections::HashMap::<u32, f64>::new();
+    for row in rows.iter().filter(|r| r.is_thread) {
+        *thread_totals.entry(row.tgid).or_default() += f64::from(row.percent_cpu);
     }
 
-    let cores = scan::cpu_count() as f32;
-    for (pid, sum) in thr_cpu {
-        let Some(&total) = proc_cpu.get(&pid) else {
+    let mut checked = 0;
+    for owner in rows
+        .iter()
+        .filter(|r| !r.is_thread && r.availability.get(Metric::Cpu).is_available())
+    {
+        let Some(&sum) = thread_totals.get(&owner.pid) else {
             continue;
         };
-        // Allowance: one full core of extra work between the two reads, which is
-        // the most a single process can add in the microseconds that separate
-        // them, plus the 1% rounding in the percent formatter.
-        let allowance = 100.0 / cores.max(1.0) + 1.0;
+        let total = f64::from(owner.percent_cpu);
+        // Each process counter is read before its threads. If the thread sum
+        // is higher, bound the intervening CPU work with a fresh reading of
+        // the same process. Several cores can run during this gap.
+        let mut later_work = 0.0;
+        if sum > total {
+            let Some(fresh) = scan::task_all_info(owner.pid) else {
+                continue;
+            };
+            if fresh.bsd.start_sec * 1_000_000 + fresh.bsd.start_usec != owner.starttime {
+                continue;
+            }
+            let now_ns = mach_ticks_to_nanos(fresh.task.user_ns)
+                .saturating_add(mach_ticks_to_nanos(fresh.task.system_ns));
+            // The displayed time rounds down to hundredths of a second.
+            let delta_ns = now_ns.saturating_sub(owner.time_ticks * 10_000_000);
+            later_work = delta_ns as f64 * 100.0 / interval_ns;
+        }
         assert!(
-            sum <= total + allowance,
-            "pid {pid}: thread CPU sums to {sum:.1}% but the process reports \
-             {total:.1}% (allowance {allowance:.1}%)"
+            sum <= total + later_work + 0.01,
+            "pid {}: threads {sum:.2}%, process {total:.2}%, later CPU at most {later_work:.2}%",
+            owner.pid,
         );
+        checked += 1;
     }
+    assert!(checked > 0, "expected a process with measurable threads");
 }
 
 #[test]
@@ -296,6 +405,15 @@ fn task_stats_ignore_thread_rows() {
     PlatformSampler::set_scan_options(&mut s, gander_core::ScanOptions::none().with_threads(true));
     let (snap_on, rows) = s.sample();
 
+    assert_eq!(
+        rows.iter().filter(|r| r.pid == 0 && !r.is_thread).count(),
+        1
+    );
+    for owner in rows.iter().filter(|row| !row.is_thread) {
+        if !owner.availability.get(Metric::Threads).is_available() {
+            assert_eq!(owner.nlwp, 0, "unreadable task contributed threads");
+        }
+    }
     let process_rows = rows.iter().filter(|r| !r.is_thread).count();
     assert_eq!(
         snap_on.tasks.total, process_rows,
@@ -316,11 +434,17 @@ fn task_stats_ignore_thread_rows() {
 fn task_counts_include_pid_zero_and_skip_unreadable_threads() {
     let mut sampler = gander_core::Sampler::default();
     let (snapshot, rows) = sampler.sample();
-    assert!(rows.iter().any(|row| row.pid == 0), "include kernel_task like htop");
+    assert!(
+        rows.iter().any(|row| row.pid == 0),
+        "include kernel_task like htop"
+    );
     let threads: usize = rows.iter().map(|row| row.nlwp.max(0) as usize).sum();
     assert_eq!(snapshot.tasks.threads, threads);
     if unsafe { libc::geteuid() } != 0 && scan::task_info(1).is_none() {
-        let launchd = rows.iter().find(|row| row.pid == 1).expect("launchd is listed");
+        let launchd = rows
+            .iter()
+            .find(|row| row.pid == 1)
+            .expect("launchd is listed");
         assert_eq!(launchd.nlwp, 0, "a denied read must not invent a thread");
     }
     assert_eq!(snapshot.tasks.total, rows.len());
@@ -440,7 +564,10 @@ fn thread_handle_is_stable_while_the_thread_lives() {
     let first = scan::list_threads(me).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(50));
     let second = scan::list_threads(me).unwrap();
-    assert_eq!(first[0], second[0], "the main thread's handle must not move");
+    assert_eq!(
+        first[0], second[0],
+        "the main thread's handle must not move"
+    );
 }
 
 /// `pth_user_time` is nanoseconds, not Mach ticks.
@@ -468,14 +595,17 @@ fn thread_cpu_time_is_in_nanoseconds() {
     let mut thread_ns = 0u64;
     for h in &handles {
         if let Some(ti) = scan::thread_info(me, *h) {
-            thread_ns = thread_ns.saturating_add(ti.user_ns).saturating_add(ti.system_ns);
+            thread_ns = thread_ns
+                .saturating_add(ti.user_ns)
+                .saturating_add(ti.system_ns);
         }
     }
     assert!(thread_ns > 0, "the test process has consumed CPU");
 
     let task = scan::task_all_info(me).expect("own task info").task;
-    let task_ns = gander_core::darwin::units::mach_ticks_to_nanos(task.user_ns)
-        .saturating_add(gander_core::darwin::units::mach_ticks_to_nanos(task.system_ns));
+    let task_ns = gander_core::darwin::units::mach_ticks_to_nanos(task.user_ns).saturating_add(
+        gander_core::darwin::units::mach_ticks_to_nanos(task.system_ns),
+    );
 
     // The two measure the same thing by different routes. Allow a wide tolerance:
     // the process total includes threads that already exited, and the two reads
@@ -483,8 +613,8 @@ fn thread_cpu_time_is_in_nanoseconds() {
     let diff = thread_ns.abs_diff(task_ns);
     // A Mach-ticks mix-up shows up as a ~41x (Apple Silicon) or ~10^6/25 ns
     // ratio; both fail this bound by a wide margin.
-    let ratio_ok = thread_ns <= task_ns.saturating_mul(25)
-        && task_ns <= thread_ns.saturating_mul(25);
+    let ratio_ok =
+        thread_ns <= task_ns.saturating_mul(25) && task_ns <= thread_ns.saturating_mul(25);
     assert!(
         ratio_ok,
         "thread sum {thread_ns} ns vs process total {task_ns} ns — if the ratio is \

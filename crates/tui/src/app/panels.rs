@@ -185,50 +185,32 @@ impl App {
         configured
     }
 
-    /// Whether any currently displayed column needs `/proc/<pid>/smaps_rollup`.
-    ///
-    /// The sampler thread reads this before every sample, so it decides whether
-    /// the kernel walks every VMA of every process on the machine. It is asked of
-    /// the *active tab's visible columns*, not of the config as a whole: a PSS
-    /// column on a tab that is not on screen costs nothing.
-    ///
-    /// The check is by field, not by name, so it cannot drift from the column
-    /// list. A field that derives from `smaps_rollup` without being listed in
-    /// `Field::needs_smaps_rollup` would be silently blank, which is why that
-    /// method lives next to the enum.
+    /// Whether the active columns or sort key need `/proc/<pid>/smaps_rollup`.
     pub fn wants_smaps_rollup(&self) -> bool {
-        self.columns().iter().any(|f| f.needs_smaps_rollup())
+        self.scan_options().smaps
     }
 
-    /// Whether any currently displayed column needs `/proc/<pid>/fdinfo`.
-    ///
-    /// Gated for the same reason `smaps_rollup` is: one directory walk and a read
-    /// per descriptor, per process, per tick.
+    /// Whether the active columns or sort key need `/proc/<pid>/fdinfo`.
     pub fn wants_gpu_fdinfo(&self) -> bool {
-        self.columns().iter().any(|f| f.needs_gpu_fdinfo())
+        self.scan_options().gpu
     }
 
-    /// Whether any currently displayed column needs a `TASKSTATS` query.
-    ///
-    /// The most expensive of the three: a netlink round trip per process per tick,
-    /// and on an unprivileged process every one of them fails with `EPERM`. The
-    /// sampler stops asking after the first refusal, so the cost is one syscall
-    /// rather than one per process — but there is still no reason to pay it for a
-    /// column nobody can see.
+    /// Whether the active columns or sort key need a `TASKSTATS` query.
     pub fn wants_delayacct(&self) -> bool {
-        self.columns().iter().any(|f| f.needs_delayacct())
+        self.scan_options().delayacct
     }
 
-    /// The whole set of expensive reads the current screen needs.
-    ///
-    /// One call, so the sampler thread cannot be told about one of the three and
-    /// left stale on the others.
+    /// F6 can select a hidden field. Include the committed sort key so the
+    /// next sample can rank every candidate, including rows outside the viewport.
     pub fn scan_options(&self) -> gander_core::ScanOptions {
-        gander_core::ScanOptions::none()
-            .with_threads(self.table.show_userland_threads)
-            .with_smaps(self.wants_smaps_rollup())
-            .with_gpu(self.wants_gpu_fdinfo())
-            .with_delayacct(self.wants_delayacct())
+        let mut options =
+            gander_core::ScanOptions::none().with_threads(self.table.show_userland_threads);
+        for field in self.columns().into_iter().chain([self.table.sort.field]) {
+            options.smaps |= field.needs_smaps_rollup();
+            options.gpu |= field.needs_gpu_fdinfo();
+            options.delayacct |= field.needs_delayacct();
+        }
+        options
     }
 
     /// Whether the active tab's columns differ from the shipped default.
@@ -986,18 +968,21 @@ impl App {
         });
     }
 
-    /// Cycle `u` through "no filter" and each uid present in the table.
-    ///
-    /// htop's `u` opens a picker; cycling is the same information with no extra
-    /// dialog and works fine for the handful of users a machine has.
+    /// Cycle through known owners and the unfiltered view.
     pub fn cycle_user_filter(&mut self) {
-        let mut uids: Vec<u32> = self.table.rows.iter().map(|r| r.uid).collect();
+        let known_uids = self
+            .table
+            .rows
+            .iter()
+            .filter(|row| row.uid_known())
+            .map(|row| row.uid);
+        let mut uids: Vec<_> = known_uids.clone().collect();
         uids.sort_unstable();
         uids.dedup();
 
         if uids.is_empty() {
             self.user_filter = None;
-            self.status = Some("no processes to filter".into());
+            self.status = Some("no known owners to filter".into());
             return;
         }
 
@@ -1012,8 +997,8 @@ impl App {
 
         self.status = Some(match self.user_filter {
             Some(uid) => {
-                let name = self.users.name(uid).to_string();
-                let count = self.table.rows.iter().filter(|r| r.uid == uid).count();
+                let name = self.users.name(uid);
+                let count = known_uids.filter(|&owner| owner == uid).count();
                 format!("showing user {name} ({count} processes)")
             }
             None => "showing all users".to_string(),
@@ -1039,13 +1024,7 @@ impl App {
         } else {
             (cur + 1) % fields.len()
         };
-        self.table.sort.field = fields[next];
-        self.table.sort.dir = if self.table.sort.field.default_sort_desc() {
-            Dir::Desc
-        } else {
-            Dir::Asc
-        };
-        self.sync_sort_to_tab();
+        self.choose_sort(fields[next], false);
         self.status = Some(format!("sort: {}", self.table.sort.field.title().trim()));
     }
 
@@ -1229,15 +1208,24 @@ impl App {
     }
 
     fn tag_with_children(&mut self) {
-        if let Some(row) = self.selected_row() {
-            let pid = row.pid;
-            let pids: std::collections::HashSet<_> =
-                tree::subtree(&self.table.rows, pid).into_iter().collect();
-            for row in &self.table.rows {
-                if pids.contains(&row.pid) {
-                    self.tags.insert(ProcessTarget::from(row));
-                }
-            }
+        let Some(row) = self.selected_row() else {
+            return;
+        };
+        // Linux exposes a distinct TID with its own start time and action target.
+        if row.is_thread && row.pid != row.tgid {
+            let target = ProcessTarget::from(row);
+            self.tags.insert(target);
+            return;
+        }
+
+        // A shared-PID thread must still belong to this incarnation of the root.
+        let family = tree::subtree_rows(&self.table.rows, row.pid);
+        if family
+            .first()
+            .is_some_and(|root| root.starttime == row.starttime)
+        {
+            self.tags
+                .extend(family.into_iter().map(ProcessTarget::from));
         }
     }
 
@@ -1773,20 +1761,10 @@ impl App {
         if widths.inspector > 0 && matches!(self.screen, Screen::ProcessList) {
             let mut users = std::mem::take(&mut self.users);
             let row = self.selected_row();
-            let user = row.map(|r| {
-                let uid = r.uid;
-                users.name(uid).to_string()
-            });
+            let user = row.filter(|r| r.uid_known()).map(|r| users.name(r.uid));
             let buf = frame.buffer_mut();
             draw_panel_divider(columns[2], buf, &self.theme);
-            crate::layout::draw_inspector(
-                columns[2],
-                buf,
-                &self.theme,
-                row,
-                &self.snapshot,
-                user.as_deref(),
-            );
+            crate::layout::draw_inspector(columns[2], buf, &self.theme, row, &self.snapshot, user);
             self.users = users;
         }
 
@@ -2541,4 +2519,3 @@ fn draw_panel_divider(area: Rect, buf: &mut Buffer, theme: &Theme) {
         }
     }
 }
-

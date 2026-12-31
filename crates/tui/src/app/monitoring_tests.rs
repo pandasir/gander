@@ -276,6 +276,86 @@ fn tree_folding_tracks_identity_and_keeps_speed_independent() {
 }
 
 #[test]
+fn subtree_tagging_from_a_process_or_shared_pid_thread_keeps_folded_descendants() {
+    let mut first = row(10, 10, "worker-a");
+    first.is_thread = true;
+    first.thread_id = Some(101);
+    let mut second = first.clone();
+    second.thread_id = Some(102);
+    let rows = vec![
+        row(10, 1, "parent"),
+        row(11, 10, "child"),
+        row(12, 10, "sibling"),
+        row(13, 11, "grandchild"),
+        row(20, 1, "already tagged"),
+        first,
+        second,
+    ];
+    let expected: Vec<_> = rows[..5].iter().map(ProcessTarget::from).collect();
+    for identity in [10, 102] {
+        let mut app = app(rows.clone());
+        app.handle_key(Key::Char('H'));
+        app.handle_key(Key::Char('t'));
+        app.handle_key(Key::Down);
+        assert_eq!(app.selected_row().unwrap().pid, 11);
+        app.handle_key(Key::Char('-'));
+        assert_eq!(app.table.visible(), 6);
+        app.handle_key(Key::End);
+        app.handle_key(Key::Char(' '));
+        app.selected = app
+            .table
+            .view
+            .order
+            .iter()
+            .position(|&i| app.table.rows[i].identity() == identity)
+            .unwrap();
+        app.handle_key(Key::Char('c'));
+        assert_eq!(app.process_targets(), expected);
+        assert_eq!(app.selected_row().unwrap().identity(), identity);
+    }
+}
+
+#[test]
+fn subtree_tagging_a_distinct_tid_targets_only_that_thread() {
+    let mut thread = row(9001, 10, "worker");
+    thread.tgid = 10;
+    thread.is_thread = true;
+    thread.thread_id = Some(9001);
+    let expected = ProcessTarget::from(&thread);
+    let mut app = app(vec![row(10, 1, "parent"), row(11, 10, "child"), thread]);
+    app.handle_key(Key::Char('H'));
+    app.handle_key(Key::End);
+    app.handle_key(Key::Char('c'));
+    assert_eq!(app.tags, [expected].into_iter().collect());
+    app.handle_key(Key::Char('U'));
+    app.handle_key(Key::Home);
+    app.handle_key(Key::Char('c'));
+    assert_eq!(
+        app.process_targets()
+            .iter()
+            .map(|t| t.pid)
+            .collect::<Vec<_>>(),
+        [10, 11]
+    );
+}
+
+#[test]
+fn subtree_tagging_an_orphan_thread_cannot_target_a_reused_pid() {
+    let mut thread = row(10, 10, "old worker");
+    thread.is_thread = true;
+    thread.thread_id = Some(101);
+    thread.percent_cpu = 90.0;
+    let mut replacement = row(10, 1, "new owner");
+    replacement.starttime += 1;
+    let mut app = app(vec![replacement, row(11, 10, "new child"), thread]);
+    app.handle_key(Key::Char('H'));
+    app.handle_key(Key::Home);
+    assert_eq!(app.selected_row().unwrap().thread_id, Some(101));
+    app.handle_key(Key::Char('c'));
+    assert!(app.tags.is_empty());
+}
+
+#[test]
 fn starter_tabs_find_hotspots_without_retargeting_selection() {
     let mut first = row(7, 1, "first");
     first.percent_cpu = 90.0;
@@ -355,4 +435,83 @@ fn user_picker_is_searchable_provisional_and_supports_empty_owners() {
     app.apply_sample(SystemSnapshot::default(), Vec::new());
     assert_eq!(app.user_filter, Some(1001));
     assert!(app.process_targets().is_empty());
+}
+
+fn unknown_owner() -> Row {
+    let mut unknown = row(7, 1, "unknown");
+    unknown.flags = unknown
+        .flags
+        .insert(gander_core::row::RowFlags::UNKNOWN_UID);
+    unknown
+}
+
+#[test]
+fn unknown_owner_is_not_displayed_or_filtered_as_root() {
+    let mut app = app(vec![unknown_owner()]);
+    assert_eq!(
+        render_field(
+            &app.table.rows[0],
+            Field::User,
+            &app.snapshot,
+            &mut app.users
+        ),
+        "-"
+    );
+    app.cycle_user_filter();
+    assert_eq!(app.user_filter, None);
+    app.handle_key(Key::Char('u'));
+    let Screen::UserPicker { owners, .. } = &app.screen else {
+        panic!("expected the user picker");
+    };
+    assert_eq!(owners.as_slice(), &[(None, "All users".to_string())]);
+    app.handle_key(Key::Enter);
+    assert_eq!(app.table.visible(), 1);
+    assert!(text(&draw(&mut app, 160, 32)).contains("USER   ?"));
+    assert!(app.users.is_empty(), "the placeholder UID was looked up");
+}
+
+#[test]
+fn only_observed_uid_zero_counts_as_root_in_both_layouts() {
+    for layout in [LayoutKind::Panels, LayoutKind::Htop] {
+        let mut root = row(8, 1, "observed");
+        root.uid = 0;
+        root.availability = MetricAvailability::all(Availability::PermissionDenied);
+        let mut app = app(vec![unknown_owner(), root]);
+        app.layout = layout;
+        app.config.tabs[0].columns = vec!["PID".into(), "USER".into(), "COMM".into()];
+
+        let buffer = draw(&mut app, 160, 32);
+        let user = app
+            .header_regions
+            .iter()
+            .find(|(_, field)| *field == Field::User)
+            .unwrap()
+            .0;
+        assert_eq!(buffer[(user.x, user.y + 1)].symbol(), "-");
+        let name = gander_core::users::Users::name_of(0);
+        let displayed: String = (user.x..user.right())
+            .map(|x| buffer[(x, user.y + 2)].symbol())
+            .collect();
+        assert_eq!(
+            displayed.trim_end(),
+            name.chars().take(user.width as usize).collect::<String>()
+        );
+        if layout == LayoutKind::Panels {
+            assert!(text(&buffer).contains("USER   ?"));
+        }
+
+        app.cycle_user_filter();
+        assert_eq!(app.user_filter, Some(0));
+        assert!(app.status.as_deref().unwrap().contains("(1 process"));
+        app.handle_key(Key::Char('u'));
+        app.handle_key(Key::Enter);
+        assert_eq!(app.user_filter, Some(0));
+        assert_eq!(app.table.visible(), 1);
+        assert_eq!(app.selected_row().unwrap().pid, 8);
+        let filtered = text(&draw(&mut app, 160, 32));
+        assert!(filtered.contains("1/2"));
+        if layout == LayoutKind::Panels {
+            assert!(filtered.contains(&format!("USER   {name}")));
+        }
+    }
 }

@@ -81,7 +81,11 @@ fn the_page_queues_are_the_memory_classes() {
     };
     close(m.free, counter("vm.stats.vm.v_free_count"), "free");
     close(m.active, counter("vm.stats.vm.v_active_count"), "active");
-    close(m.inactive, counter("vm.stats.vm.v_inactive_count"), "inactive");
+    close(
+        m.inactive,
+        counter("vm.stats.vm.v_inactive_count"),
+        "inactive",
+    );
     close(m.wired, counter("vm.stats.vm.v_wire_count"), "wired");
     close(m.laundry, counter("vm.stats.vm.v_laundry_count"), "laundry");
 
@@ -143,11 +147,7 @@ fn per_core_cpu_counters_match_kern_cp_times() {
     let (snap, _rows) = s.sample();
 
     let ncpu = sysctl_u64("hw.ncpu").expect("hw.ncpu") as usize;
-    assert_eq!(
-        snap.cpu.len(),
-        ncpu + 1,
-        "one aggregate plus one per core"
-    );
+    assert_eq!(snap.cpu.len(), ncpu + 1, "one aggregate plus one per core");
     assert_eq!(snap.cpu_count(), ncpu);
     assert!(snap.cpu[0].total() > 0, "the aggregate has been ticking");
 
@@ -204,7 +204,11 @@ fn every_row_has_a_pid_and_a_command() {
         );
     }
 
-    let mut pids: Vec<u32> = rows.iter().filter(|r| !r.is_thread).map(|r| r.pid).collect();
+    let mut pids: Vec<u32> = rows
+        .iter()
+        .filter(|r| !r.is_thread)
+        .map(|r| r.pid)
+        .collect();
     let n = pids.len();
     pids.sort_unstable();
     pids.dedup();
@@ -310,7 +314,10 @@ fn state_letters_are_the_ones_ps_prints() {
 
     // Two columns, one header line. `ps`'s `pid=` spelling (suppress the header)
     // is mangled by this shell, so the header is skipped by position instead.
-    let out = Command::new("ps").args(["-axo", "pid,stat"]).output().expect("ps");
+    let out = Command::new("ps")
+        .args(["-axo", "pid,stat"])
+        .output()
+        .expect("ps");
     let text = String::from_utf8_lossy(&out.stdout);
     let mut theirs = std::collections::HashMap::new();
     for line in text.lines().skip(1) {
@@ -353,7 +360,12 @@ fn state_letters_are_the_ones_ps_prints() {
     // `L` are included: FreeBSD prints both and Linux has neither.
     let known = rows
         .iter()
-        .filter(|r| matches!(r.state, b'R' | b'S' | b'I' | b'D' | b'T' | b'Z' | b'W' | b'L'))
+        .filter(|r| {
+            matches!(
+                r.state,
+                b'R' | b'S' | b'I' | b'D' | b'T' | b'Z' | b'W' | b'L'
+            )
+        })
         .count();
     assert!(
         known * 10 >= rows.len() * 9,
@@ -392,7 +404,10 @@ fn the_identity_strings_are_the_ones_ps_reports() {
     );
 
     // The cwd must be the directory this test is running in.
-    let expected_cwd = std::env::current_dir().expect("cwd").to_string_lossy().to_string();
+    let expected_cwd = std::env::current_dir()
+        .expect("cwd")
+        .to_string_lossy()
+        .to_string();
     assert_eq!(
         mine.cwd.as_deref(),
         Some(expected_cwd.as_str()),
@@ -402,7 +417,10 @@ fn the_identity_strings_are_the_ones_ps_reports() {
     // The exe path must exist, and start with a slash.
     let exe = mine.exe.as_deref().expect("exe");
     assert!(exe.starts_with('/'), "exe {exe:?} is not absolute");
-    assert!(std::path::Path::new(exe).exists(), "exe {exe:?} is not a file");
+    assert!(
+        std::path::Path::new(exe).exists(),
+        "exe {exe:?} is not a file"
+    );
 
     // And the row must have the right owner.
     // SAFETY: `getuid` has no preconditions.
@@ -423,7 +441,10 @@ fn threads_are_listed_only_when_asked_for() {
     let (_snap, rows) = s.sample();
     let threads: Vec<&Row> = rows.iter().filter(|r| r.is_thread).collect();
     // A VM with kernel threads always has some.
-    assert!(!threads.is_empty(), "this machine has multi-threaded processes");
+    assert!(
+        !threads.is_empty(),
+        "this machine has multi-threaded processes"
+    );
 
     let mut seen = std::collections::HashSet::new();
     for t in &threads {
@@ -482,30 +503,40 @@ fn sorting_yields_a_permutation_and_is_stable() {
                 assert!(!seen[i], "{field:?} {dir:?} repeated a row");
                 seen[i] = true;
             }
-            assert!(
-                seen.iter().all(|s| *s),
-                "{field:?} {dir:?} skipped a row"
-            );
+            assert!(seen.iter().all(|s| *s), "{field:?} {dir:?} skipped a row");
         }
     }
 
     // Ties keep the pid tie-break in both directions: a descending sort of a
     // column where every value is equal must still read in ascending pid order,
     // not backwards. That is the bug `reverse()` used to cause.
-    let same = table.rows.iter().all(|r| r.percent_cpu == table.rows[0].percent_cpu);
+    let same = table
+        .rows
+        .iter()
+        .all(|r| r.percent_cpu == table.rows[0].percent_cpu);
     if same {
         table.sort = Sort {
             field: Field::PercentCpu,
             dir: Dir::Desc,
         };
         table.reorder(&visibility);
-        let desc: Vec<u32> = table.view.order.iter().map(|&i| table.rows[i].pid).collect();
+        let desc: Vec<u32> = table
+            .view
+            .order
+            .iter()
+            .map(|&i| table.rows[i].pid)
+            .collect();
         table.sort = Sort {
             field: Field::PercentCpu,
             dir: Dir::Asc,
         };
         table.reorder(&visibility);
-        let asc: Vec<u32> = table.view.order.iter().map(|&i| table.rows[i].pid).collect();
+        let asc: Vec<u32> = table
+            .view
+            .order
+            .iter()
+            .map(|&i| table.rows[i].pid)
+            .collect();
         assert_eq!(desc, asc, "ties must not reverse with direction");
     }
 }
@@ -514,22 +545,27 @@ fn sorting_yields_a_permutation_and_is_stable() {
 fn filtering_keeps_the_matching_rows() {
     let mut s = gander_core::Sampler::default();
     let (_snap, rows) = s.sample();
-    // The test binary's name is the integration-test target, and its command line
-    // contains the path it was started from, so filtering on a substring proves
-    // the predicate ran rather than that one particular row matched.
-    let filter = gander_core::table::Filter::parse("gander").expect("filter");
-    let matching = rows.iter().filter(|r| filter.matches(r)).count();
-    let direct = rows
+    // Cargo names the test executable after this target, even in a custom build directory.
+    let needle = env!("CARGO_CRATE_NAME");
+    let filter = gander_core::table::Filter::parse(needle).expect("filter");
+    let matching: Vec<_> = rows
         .iter()
-        .filter(|r| {
-            r.display_command().contains("gander") || r.comm.as_str().contains("gander")
-        })
-        .count();
+        .filter(|r| filter.matches(r))
+        .map(|r| r.pid)
+        .collect();
+    let direct: Vec<_> = rows
+        .iter()
+        .filter(|r| r.display_command().to_ascii_lowercase().contains(needle))
+        .map(|r| r.pid)
+        .collect();
     assert_eq!(
         matching, direct,
         "the filter must agree with a direct search"
     );
-    assert!(matching > 0, "this test binary's own row must match");
+    assert!(
+        matching.contains(&std::process::id()),
+        "this test binary's own row must match"
+    );
 }
 
 #[test]

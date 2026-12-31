@@ -33,9 +33,7 @@ pub struct Stable {
     pub exe: Option<Arc<str>>,
     /// The process's working directory.
     ///
-    /// Cached alongside `exe` rather than read per sample: it costs a `readlink`
-    /// per process, and it is display-only — nothing sorts or filters on it by
-    /// default. The cost is one syscall per process per *lifetime*, not per tick.
+    /// Refreshed alongside `exe` when the identity cache entry expires.
     pub cwd: Option<Arc<str>>,
     /// Login session id.
     ///
@@ -48,17 +46,16 @@ pub struct Stable {
     /// `0` is "unknown", which is what `getsid` yields for another user's process
     /// (`EPERM`). It renders `-`.
     pub session: u32,
-    /// Process group and the terminal's foreground group, so a thread row can
-    /// inherit them instead of re-asking the kernel per thread.
+    /// Process group and the terminal's foreground group. Linux and macOS
+    /// supply these on the current process row for its threads to inherit.
     ///
     /// `tpgid` is `-1` when the terminal has no foreground job.
     pub pgrp: u32,
     pub tpgid: i64,
     /// The controlling terminal's device, in the platform's own encoding.
     ///
-    /// Linux leaves this `0` because `tty_nr` arrives in the `stat` the scan
-    /// already parses; macOS fills it from `e_tdev`, since `proc_bsdinfo` is a
-    /// separate call per process and the thread pass should not repeat it.
+    /// Linux reads `tty_nr` from `stat` and macOS reads `e_tdev` from the
+    /// combined query each tick. Both use the current process row directly.
     pub tty_dev: i64,
     /// Whether the executable has been replaced or deleted on disk.
     ///
@@ -94,7 +91,12 @@ impl Cache {
         self.get_at(pid, starttime, std::time::Instant::now())
     }
 
-    fn get_at(&self, pid: Pid, starttime: u64, now: std::time::Instant) -> Option<&Stable> {
+    pub(crate) fn get_at(
+        &self,
+        pid: Pid,
+        starttime: u64,
+        now: std::time::Instant,
+    ) -> Option<&Stable> {
         let entry = self.hits.get(&(pid, starttime))?;
         // Spread refreshes over ten seconds, while always staying below 30s.
         let ttl = std::time::Duration::from_secs(20 + u64::from(pid % 10));
@@ -102,7 +104,13 @@ impl Cache {
     }
 
     pub fn insert(&mut self, pid: Pid, starttime: u64, stable: Stable) {
-        self.hits.insert((pid, starttime), CachedStable { value: stable, refreshed: std::time::Instant::now() });
+        self.hits.insert(
+            (pid, starttime),
+            CachedStable {
+                value: stable,
+                refreshed: std::time::Instant::now(),
+            },
+        );
     }
 
     /// Forget entries whose process is gone. Called once per tick with the set
@@ -160,6 +168,18 @@ pub struct Sort {
     pub dir: Dir,
 }
 
+impl Sort {
+    /// Use the field's initial direction for a new interactive or batch sort.
+    pub fn for_field(field: crate::row::Field) -> Self {
+        let dir = if field.default_sort_desc() {
+            Dir::Desc
+        } else {
+            Dir::Asc
+        };
+        Self { field, dir }
+    }
+}
+
 impl Default for Sort {
     /// Neutral core-table order. The TUI explicitly applies its per-tab sort;
     /// fresh resource tabs need not change ordering for other core consumers.
@@ -196,141 +216,127 @@ pub fn sort_order(rows: &[Row], order: &mut [usize], sort: Sort) {
     // Reversing the *comparison* rather than the vector, and keeping the pid
     // tie-break outside the reversal, fixes both: an equal group reads in
     // ascending pid order in either direction, and never shuffles.
-    let descending = sort.dir == Dir::Desc;
-    order.sort_unstable_by(|a, b| {
-        let available_a = rows[*a].availability.field(sort.field).is_available();
-        let available_b = rows[*b].availability.field(sort.field).is_available();
-        let availability = available_b.cmp(&available_a);
-        let primary = if available_a && available_b {
-            compare_by(rows, sort.field, *a, *b)
-        } else {
-            std::cmp::Ordering::Equal
-        };
-        let primary = if descending {
-            primary.reverse()
-        } else {
-            primary
-        };
-        availability
-            .then(primary)
-            .then_with(|| rows[*a].pid.cmp(&rows[*b].pid))
-            .then_with(|| rows[*a].identity().cmp(&rows[*b].identity()))
-            .then_with(|| rows[*a].starttime.cmp(&rows[*b].starttime))
+    order.sort_unstable_by(|&left, &right| {
+        let a = &rows[left];
+        let b = &rows[right];
+        compare_by(a, b, sort)
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.identity().cmp(&b.identity()))
+            .then_with(|| a.starttime.cmp(&b.starttime))
     });
 }
 
-/// Compare two rows by `field`, ascending. Used by the descending sort so the
-/// reversal can be applied to the comparison instead of to the finished vector.
-fn compare_by(rows: &[Row], field: crate::row::Field, a: usize, b: usize) -> std::cmp::Ordering {
+impl Dir {
+    fn apply(self, comparison: std::cmp::Ordering) -> std::cmp::Ordering {
+        match self {
+            Dir::Asc => comparison,
+            Dir::Desc => comparison.reverse(),
+        }
+    }
+
+    /// Only measured values change direction. Missing values always come last.
+    #[cfg(target_os = "linux")]
+    fn compare_optional<T>(
+        self,
+        a: Option<T>,
+        b: Option<T>,
+        compare: impl FnOnce(&T, &T) -> std::cmp::Ordering,
+    ) -> std::cmp::Ordering {
+        match (a, b) {
+            (Some(a), Some(b)) => self.apply(compare(&a, &b)),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        }
+    }
+}
+
+fn compare_by(a: &Row, b: &Row, sort: Sort) -> std::cmp::Ordering {
     use crate::row::Field as F;
-    match field {
-        F::Pid => rows[a].pid.cmp(&rows[b].pid),
-        F::Ppid => rows[a].ppid.cmp(&rows[b].ppid),
-        F::Pgrp => rows[a].pgrp.cmp(&rows[b].pgrp),
-        F::Comm => rows[a].comm.cmp(&rows[b].comm),
-        F::User => rows[a].uid_known().cmp(&rows[b].uid_known()).then_with(|| rows[a].uid.cmp(&rows[b].uid)),
-        F::Priority => rows[a].priority.cmp(&rows[b].priority),
-        F::Nice => rows[a].nice.cmp(&rows[b].nice),
-        F::PercentCpu | F::PercentNormCpu => rows[a].percent_cpu.total_cmp(&rows[b].percent_cpu),
-        F::PercentMem => rows[a].percent_mem.total_cmp(&rows[b].percent_mem),
-        F::ResMem => rows[a].res.cmp(&rows[b].res),
-        F::VirtMem => rows[a].virt.cmp(&rows[b].virt),
-        F::Time => rows[a].time_ticks.cmp(&rows[b].time_ticks),
-        F::Elapsed => rows[a].elapsed.cmp(&rows[b].elapsed),
-        F::Nlwp => rows[a].nlwp.cmp(&rows[b].nlwp),
-        F::MinFlt => rows[a].min_flt.cmp(&rows[b].min_flt),
-        F::MajFlt => rows[a].maj_flt.cmp(&rows[b].maj_flt),
-        // Identity and session fields. Each needs its own comparator: `_` is the
-        // pid comparator, so a column without one sorts by pid while claiming to
-        // sort by something else.
-        F::Session => rows[a].session.cmp(&rows[b].session),
-        F::Tty => rows[a].tty_nr.cmp(&rows[b].tty_nr),
-        F::Tpgid => rows[a].tpgid.cmp(&rows[b].tpgid),
-        F::StartTime => rows[a].starttime.cmp(&rows[b].starttime),
-        F::Tgid => rows[a].tgid.cmp(&rows[b].tgid),
-        F::SchedPolicy => rows[a].sched_policy.cmp(&rows[b].sched_policy),
-        F::ProcComm => rows[a].comm.cmp(&rows[b].comm),
-        // The path fields are `Option<Box<str>>`: `None` (another user's process)
-        // sorts below any real path, the same rule the PSS family follows for a
-        // figure that was never read.
-        F::ProcExe => rows[a]
+    let available_a = a.availability.field(sort.field).is_available();
+    let available_b = b.availability.field(sort.field).is_available();
+    if !available_a || !available_b {
+        return available_b.cmp(&available_a);
+    }
+    let dir = sort.dir;
+    let primary = match sort.field {
+        F::Pid => a.pid.cmp(&b.pid),
+        F::State => a.state.cmp(&b.state),
+        F::Ppid => a.ppid.cmp(&b.ppid),
+        F::Pgrp => a.pgrp.cmp(&b.pgrp),
+        F::Comm | F::ProcComm => a.comm.cmp(&b.comm),
+        F::User => a
+            .uid_known()
+            .cmp(&b.uid_known())
+            .then_with(|| a.uid.cmp(&b.uid)),
+        F::Priority => a.priority.cmp(&b.priority),
+        F::Nice => a.nice.cmp(&b.nice),
+        F::PercentCpu | F::PercentNormCpu => a.percent_cpu.total_cmp(&b.percent_cpu),
+        F::PercentMem => a.percent_mem.total_cmp(&b.percent_mem),
+        F::ResMem => a.res.cmp(&b.res),
+        F::VirtMem => a.virt.cmp(&b.virt),
+        F::Time => a.time_ticks.cmp(&b.time_ticks),
+        F::Elapsed => a.elapsed.cmp(&b.elapsed),
+        F::Nlwp => a.nlwp.cmp(&b.nlwp),
+        F::MinFlt => a.min_flt.cmp(&b.min_flt),
+        F::MajFlt => a.maj_flt.cmp(&b.maj_flt),
+        F::Session => a.session.cmp(&b.session),
+        F::Tty => a.tty_nr.cmp(&b.tty_nr),
+        F::Tpgid => a.tpgid.cmp(&b.tpgid),
+        F::StartTime => a.starttime.cmp(&b.starttime),
+        F::Tgid => a.tgid.cmp(&b.tgid),
+        F::SchedPolicy => a.sched_policy.cmp(&b.sched_policy),
+        F::ProcExe => a
             .exe
             .as_deref()
             .unwrap_or("")
-            .cmp(rows[b].exe.as_deref().unwrap_or("")),
-        F::Cwd => rows[a]
+            .cmp(b.exe.as_deref().unwrap_or("")),
+        F::Cwd => a
             .cwd
             .as_deref()
             .unwrap_or("")
-            .cmp(rows[b].cwd.as_deref().unwrap_or("")),
-        F::Processor => rows[a].processor.cmp(&rows[b].processor),
+            .cmp(b.cwd.as_deref().unwrap_or("")),
+        F::Processor => a.processor.cmp(&b.processor),
         #[cfg(target_os = "linux")]
-        F::Cgroup => rows[a]
+        F::Cgroup => a
             .cgroup
             .as_deref()
             .unwrap_or("")
-            .cmp(rows[b].cgroup.as_deref().unwrap_or("")),
+            .cmp(b.cgroup.as_deref().unwrap_or("")),
         #[cfg(target_os = "linux")]
         F::Container => {
-            let key = |i: usize| {
+            fn key(row: &Row) -> (&str, &str) {
                 (
-                    rows[i].container_runtime.as_deref().unwrap_or(""),
-                    rows[i].container.as_deref().unwrap_or(""),
+                    row.container_runtime.as_deref().unwrap_or(""),
+                    row.container.as_deref().unwrap_or(""),
                 )
-            };
+            }
             key(a).cmp(&key(b))
         }
-        // The PSS family. `None` (not read, or not readable) sorts below any real
-        // figure in both directions, because an unknown cost is not a small one —
-        // but the tie-break on pid keeps the placeholder rows in a stable order.
-        //
-        // Sorting by these is exactly when the sampler is told to read
-        // `smaps_rollup`, so the column that orders the list is also the column
-        // that pays for it.
         #[cfg(target_os = "linux")]
-        F::Pss => rows[a].pss.unwrap_or(0).cmp(&rows[b].pss.unwrap_or(0)),
+        F::Pss => return dir.compare_optional(a.pss, b.pss, Ord::cmp),
         #[cfg(target_os = "linux")]
-        F::Epss => rows[a].epss.unwrap_or(0).cmp(&rows[b].epss.unwrap_or(0)),
+        F::Epss => return dir.compare_optional(a.epss, b.epss, Ord::cmp),
         #[cfg(target_os = "linux")]
-        F::Private => rows[a]
-            .private
-            .unwrap_or(0)
-            .cmp(&rows[b].private.unwrap_or(0)),
+        F::Private => return dir.compare_optional(a.private, b.private, Ord::cmp),
         #[cfg(target_os = "linux")]
-        F::Swap => rows[a]
-            .swap_bytes
-            .unwrap_or(0)
-            .cmp(&rows[b].swap_bytes.unwrap_or(0)),
+        F::Swap => return dir.compare_optional(a.swap_bytes, b.swap_bytes, Ord::cmp),
         #[cfg(target_os = "linux")]
-        F::GpuPercent => rows[a]
-            .gpu_percent
-            .unwrap_or(0.0)
-            .total_cmp(&rows[b].gpu_percent.unwrap_or(0.0)),
+        F::GpuPercent => return dir.compare_optional(a.gpu_percent, b.gpu_percent, f32::total_cmp),
         #[cfg(target_os = "linux")]
-        F::GpuTime => rows[a]
-            .gpu_ns
-            .unwrap_or(0)
-            .cmp(&rows[b].gpu_ns.unwrap_or(0)),
-        // Delay percentages. Unread (`None`) sorts as zero, which puts it with
-        // processes that measured zero delay rather than above them: a row that
-        // was never read must not outrank one that was.
+        F::GpuTime => return dir.compare_optional(a.gpu_ns, b.gpu_ns, Ord::cmp),
         #[cfg(target_os = "linux")]
-        F::CpuDelayPercent => rows[a]
-            .cpu_delay_percent
-            .unwrap_or(0.0)
-            .total_cmp(&rows[b].cpu_delay_percent.unwrap_or(0.0)),
+        F::CpuDelayPercent => {
+            return dir.compare_optional(a.cpu_delay_percent, b.cpu_delay_percent, f32::total_cmp)
+        }
         #[cfg(target_os = "linux")]
-        F::IoDelayPercent => rows[a]
-            .io_delay_percent
-            .unwrap_or(0.0)
-            .total_cmp(&rows[b].io_delay_percent.unwrap_or(0.0)),
+        F::IoDelayPercent => {
+            return dir.compare_optional(a.io_delay_percent, b.io_delay_percent, f32::total_cmp)
+        }
         #[cfg(target_os = "linux")]
-        F::SwapDelayPercent => rows[a]
-            .swap_delay_percent
-            .unwrap_or(0.0)
-            .total_cmp(&rows[b].swap_delay_percent.unwrap_or(0.0)),
-        _ => rows[a].pid.cmp(&rows[b].pid),
-    }
+        F::SwapDelayPercent => {
+            return dir.compare_optional(a.swap_delay_percent, b.swap_delay_percent, f32::total_cmp)
+        }
+    };
+    dir.apply(primary)
 }
 
 /// Case-insensitive fixed-string filter, `|`-separated, matching htop's F4.
@@ -662,7 +668,9 @@ mod cache_freshness_tests {
         let then = Instant::now();
         assert!(cache.get_at(10, 100, then).is_some());
         assert!(cache.get_at(10, 101, then).is_none());
-        assert!(cache.get_at(10, 100, then + Duration::from_secs(30)).is_none());
+        assert!(cache
+            .get_at(10, 100, then + Duration::from_secs(30))
+            .is_none());
     }
 
     #[cfg(unix)]
@@ -698,6 +706,13 @@ mod cache_freshness_tests {
         assert_eq!(refreshed.cgroup.as_deref(), Some("/docker/abc123"));
         #[cfg(target_os = "linux")]
         assert_eq!(refreshed.container.as_deref(), Some("abc123"));
+
+        std::fs::remove_file(root.join("17/status")).unwrap();
+        cache.hits.get_mut(&(17, 10)).unwrap().refreshed -= Duration::from_secs(30);
+        let unavailable = crate::linux::scan::read_identity(&root, 17, 10, &mut cache);
+        assert_eq!(unavailable.uid, u32::MAX);
+        assert_eq!(cache.get(17, 10).unwrap().uid, u32::MAX);
+        assert_eq!(unavailable.cmdline.as_deref(), Some("new-command"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -717,6 +732,24 @@ mod tests {
         b.percent_mem = 10.0;
         b.comm.try_push_str("beta").unwrap();
         vec![a, b]
+    }
+
+    #[test]
+    fn state_sort_reverses_states_but_keeps_pid_ties_ascending() {
+        let mut rows = [1, 2, 3].map(Row::default_for_test);
+        rows[0].state = b'S';
+        let mut order = [2, 1, 0];
+        for (dir, expected) in [(Dir::Asc, [1, 2, 0]), (Dir::Desc, [0, 1, 2])] {
+            sort_order(
+                &rows,
+                &mut order,
+                Sort {
+                    field: Field::State,
+                    dir,
+                },
+            );
+            assert_eq!(order, expected);
+        }
     }
 
     #[test]

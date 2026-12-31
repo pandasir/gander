@@ -121,9 +121,7 @@ fn the_m3_fields_are_selectable() {
     }
 }
 
-/// Sorting by a PSS-derived column must sort by that figure, not fall through to
-/// pid — the `_` arm of `sort_order` is the pid comparator, so a new field with no
-/// arm silently sorts by pid and looks like a sort that does nothing.
+/// PSS ordering must reflect the measured values even when PID order differs.
 #[cfg(target_os = "linux")]
 #[test]
 fn sorting_by_pss_sorts_by_pss() {
@@ -146,30 +144,24 @@ fn sorting_by_pss_sorts_by_pss() {
     assert_eq!(pids, vec![2, 3, 1], "ascending PSS");
 }
 
-/// A row whose PSS was never read must sort below one that has a figure, in both
-/// directions of the tie-break, rather than being treated as zero-cost.
+/// Measured zero ranks ahead of missing PSS in both directions.
 #[cfg(target_os = "linux")]
 #[test]
 fn unread_pss_sorts_as_unknown() {
-    let mut a = gander_core::row::Row::default_for_test(1);
-    a.pss = None;
-    let mut b = gander_core::row::Row::default_for_test(2);
-    b.pss = Some(0);
-    let rows = vec![a, b];
-
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    table::sort_order(
-        &rows,
-        &mut order,
-        Sort {
-            field: Field::Pss,
-            dir: Dir::Desc,
-        },
-    );
-    // `Some(0)` and `None` compare equal, so the pid tie-break decides — which is
-    // the point: the placeholder never jumps to the top of a descending sort.
-    let pids: Vec<u32> = order.iter().map(|&i| rows[i].pid).collect();
-    assert_eq!(pids, vec![1, 2], "equal values fall back to pid, ascending");
+    let mut rows = [1, 2].map(gander_core::row::Row::default_for_test);
+    rows[1].pss = Some(0);
+    for dir in [Dir::Asc, Dir::Desc] {
+        let mut order = [0, 1];
+        table::sort_order(
+            &rows,
+            &mut order,
+            Sort {
+                field: Field::Pss,
+                dir,
+            },
+        );
+        assert_eq!(order.map(|i| rows[i].pid), [2, 1]);
+    }
 }
 
 fn tempfile_dir() -> std::path::PathBuf {

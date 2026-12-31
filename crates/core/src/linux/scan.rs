@@ -1,11 +1,12 @@
 //! Reading `/proc` and `/sys`.
 //!
-//! All hot-path reads go through `thread_local!` scratch buffers so a scan
-//! allocates nothing per process (`docs/DESIGN.md` §9.4).
+//! Process and thread stat reads reuse per-worker path and input buffers.
 
 use std::cell::RefCell;
+use std::ffi::CStr;
 use std::fs;
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,47 +17,62 @@ use crate::table::{Cache, Stable};
 use crate::Pid;
 
 thread_local! {
-    static BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(4096));
+    static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0; 4096]);
     static PATH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(64));
 }
 
-/// Read a whole file into the thread-local buffer, returning its length.
-///
-/// `ENOENT` is the common case (the process exited between `readdir` and now),
-/// so it is reported as `None` rather than as an error.
-fn read_into_buf(path: &[u8]) -> Option<usize> {
-    let mut file = fs::File::open(std::ffi::OsStr::from_bytes(path)).ok()?;
-    BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        b.clear();
-        use std::io::Read as _;
-        file.read_to_end(&mut b).ok()
-    })
+/// Keep initialized storage across reads. Only bytes before `used` belong to
+/// this file, and the caller gets a length only after a successful EOF.
+fn read_into_buf(mut reader: impl io::Read, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let mut used = 0;
+    let mut probe = [0];
+    loop {
+        // Probe for EOF before growing a buffer that fits the record exactly.
+        let full = used == buf.len();
+        let dest = if full {
+            &mut probe[..]
+        } else {
+            &mut buf[used..]
+        };
+        match reader.read(dest) {
+            Ok(0) => return Ok(used),
+            Ok(n) => {
+                if full {
+                    buf.push(probe[0]);
+                    buf.resize(buf.capacity(), 0);
+                }
+                used += n;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Run `f` with the contents of `path`, using the shared scratch buffer.
 fn with_file<R>(path: &[u8], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
-    let n = read_into_buf(path)?;
-    BUF.with(|b| {
-        let b = b.borrow();
-        Some(f(&b[..n]))
+    let file = fs::File::open(std::ffi::OsStr::from_bytes(path)).ok()?;
+    BUF.with_borrow_mut(|buf| {
+        let n = read_into_buf(file, buf).ok()?;
+        Some(f(&buf[..n]))
     })
 }
 
 /// Build `"<root>/<pid>/<suffix>"` into the thread-local path buffer and run `f`
 /// with the resulting path.
-fn proc_path(root: &Path, pid: Pid, suffix: &str, f: impl FnOnce(&[u8])) {
-    PATH.with(|p| {
-        let mut p = p.borrow_mut();
+fn proc_path<R>(root: &Path, pid: Pid, suffix: &str, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    PATH.with_borrow_mut(|p| {
         p.clear();
         p.extend_from_slice(root.as_os_str().as_bytes());
-        p.push(b'/');
-        write_pid(&mut p, pid);
+        if !p.is_empty() && !p.ends_with(b"/") {
+            p.push(b'/');
+        }
+        write_pid(p, pid);
         if !suffix.is_empty() {
             p.push(b'/');
             p.extend_from_slice(suffix.as_bytes());
         }
-        f(&p);
+        f(p)
     })
 }
 
@@ -123,34 +139,65 @@ pub fn read_thread_stat(
     pid: Pid,
     tid: Pid,
 ) -> Option<(crate::row::CommBuf, super::parse::StatFields)> {
-    let path = root
-        .join(pid.to_string())
-        .join("task")
-        .join(tid.to_string())
-        .join("stat");
-    let bytes = fs::read(path).ok()?;
-    let (_pid, comm, fields) = super::parse::parse_stat(&bytes)?;
-    Some((comm, fields))
+    read_task_stat(root, pid, Some(tid)).ok()
 }
 
 /// Read the `stat` file of one process.
 pub fn read_stat(root: &Path, pid: Pid) -> Option<(crate::row::CommBuf, super::parse::StatFields)> {
-    let mut slot = None;
-    proc_path(root, pid, "stat", |p| {
-        slot = with_file(p, super::parse::parse_stat).flatten();
-    });
-    let (_pid, comm, fields) = slot?;
-    Some((comm, fields))
+    read_stat_checked(root, pid).ok()
 }
 
 pub fn read_stat_checked(
     root: &Path,
     pid: Pid,
 ) -> io::Result<(crate::row::CommBuf, super::parse::StatFields)> {
-    let bytes = fs::read(root.join(pid.to_string()).join("stat"))?;
-    super::parse::parse_stat(&bytes)
-        .map(|(_, comm, fields)| (comm, fields))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))
+    read_task_stat(root, pid, None)
+}
+
+fn read_task_stat(
+    root: &Path,
+    pid: Pid,
+    tid: Option<Pid>,
+) -> io::Result<(crate::row::CommBuf, super::parse::StatFields)> {
+    let file = proc_path(root, pid, "", |path| {
+        if let Some(tid) = tid {
+            path.extend_from_slice(b"/task/");
+            write_pid(path, tid);
+        }
+        path.extend_from_slice(b"/stat\0");
+        let path = CStr::from_bytes_with_nul(path).map_err(|_| io::ErrorKind::InvalidInput)?;
+        open_stat(path)
+    })?;
+    read_stat_from(file)
+}
+
+/// Pass the existing terminated path directly to open(2). File::open would
+/// allocate another C string for long fixture or alternate proc roots.
+fn open_stat(path: &CStr) -> io::Result<fs::File> {
+    loop {
+        // SAFETY: path is a live NUL-terminated C string. No mode argument is
+        // needed because the flags never request file creation.
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            // SAFETY: open returned a new descriptor. File takes sole ownership.
+            return Ok(unsafe { fs::File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn read_stat_from(
+    reader: impl io::Read,
+) -> io::Result<(crate::row::CommBuf, super::parse::StatFields)> {
+    BUF.with_borrow_mut(|buf| {
+        let n = read_into_buf(reader, buf)?;
+        super::parse::parse_stat(&buf[..n])
+            .map(|(_, comm, fields)| (comm, fields))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))
+    })
 }
 
 /// Join a NUL-separated `cmdline` into a displayable single line.
@@ -183,7 +230,10 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
 
     // Linux reserves all-ones as the invalid uid (-1). Keep it internal to
     // the cache and expose an unknown flag rather than fabricating root.
-    let mut stable = Stable { uid: u32::MAX, ..Stable::default() };
+    let mut stable = Stable {
+        uid: u32::MAX,
+        ..Stable::default()
+    };
 
     proc_path(root, pid, "status", |p| {
         if let Some(uid) = with_file(p, super::parse::parse_status_uid).flatten() {
@@ -265,8 +315,8 @@ pub fn read_identity(root: &Path, pid: Pid, starttime: u64, cache: &mut Cache) -
             Some(true)
         )
     {
-        container = Some("?".to_string().into_boxed_str());
-        container_runtime = Some("container".to_string().into_boxed_str());
+        container = Some(Arc::from("?"));
+        container_runtime = Some(Arc::from("container"));
     }
 
     #[cfg(target_os = "linux")]
@@ -515,6 +565,64 @@ mod tests {
             root_only = String::from_utf8_lossy(b).into_owned();
         });
         assert_eq!(root_only, "/proc/1");
+
+        let root = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff/"));
+        proc_path(root, 42, "stat", |path| {
+            assert_eq!(path.as_slice(), b"/tmp/\xff/42/stat");
+        });
+    }
+
+    #[test]
+    fn stat_buffer_grows_only_when_the_record_exceeds_capacity() {
+        let mut buf = vec![0; 4];
+        let initial = buf.capacity();
+        assert_eq!(read_into_buf(&b"1234"[..], &mut buf).unwrap(), 4);
+        assert_eq!(buf.capacity(), initial);
+        assert_eq!(read_into_buf(&b"abcde"[..], &mut buf).unwrap(), 5);
+        assert_eq!(&buf[..5], b"abcde");
+        let grown = buf.capacity();
+        assert!(grown > initial);
+        for bytes in [&b"x"[..], &b"short"[..], &b""[..]] {
+            let n = read_into_buf(bytes, &mut buf).unwrap();
+            assert_eq!(&buf[..n], bytes);
+            assert_eq!(buf.capacity(), grown);
+        }
+    }
+
+    #[test]
+    fn stat_errors_discard_partial_and_previous_records() {
+        use std::io::Read;
+
+        struct Failure(io::ErrorKind);
+        impl Read for Failure {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+
+        let valid = &include_bytes!("../../tests/fixtures/proc/42/stat")[..];
+        let expected = read_stat_from(valid).unwrap();
+        // Even a parseable prefix must be discarded if the next read fails.
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let error = read_stat_from(valid.chain(Failure(kind))).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            let invalid = read_stat_from(&b"42 "[..]).unwrap_err();
+            assert_eq!(invalid.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(read_stat_from(valid).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn stat_path_rejects_embedded_nul() {
+        let root = Path::new("/proc\0/other");
+        assert_eq!(
+            read_stat_checked(root, 42).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(read_thread_stat(root, 42, 43).is_none());
     }
 
     #[test]

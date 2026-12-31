@@ -83,6 +83,20 @@ fn memory(_row: &Row) -> serde_json::Value {
 mod tests {
     use super::*;
     use gander_core::metrics::{Availability, MetricAvailability};
+    use gander_core::row::RowFlags;
+
+    #[test]
+    fn numeric_zero_distinguishes_root_from_an_unknown_owner() {
+        let root = Row::default_for_test(1);
+        let mut unknown = Row::default_for_test(2);
+        unknown.flags = unknown.flags.insert(RowFlags::UNKNOWN_UID);
+
+        let rows = serde_json::to_value([Process::from(&root), Process::from(&unknown)]).unwrap();
+        assert_eq!(rows[0]["uid"], 0);
+        assert_eq!(rows[0]["uid_known"], true);
+        assert_eq!(rows[1]["uid"], 0);
+        assert_eq!(rows[1]["uid_known"], false);
+    }
 
     #[test]
     fn nullable_metrics_and_known_zero_have_distinct_contracts() {

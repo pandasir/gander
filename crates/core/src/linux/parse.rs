@@ -4,6 +4,7 @@
 //! layer is testable against committed fixtures on any OS
 //! (`docs/DESIGN.md` §10).
 
+use crate::metrics::{Availability, Metric};
 use crate::row::{CommBuf, Row, RowFlags};
 use crate::system::{
     CpuTimes, DiskCounters, MemInfo, NetCounters, PsiLine, PsiResource, SwapInfo, ZramDevice,
@@ -37,6 +38,17 @@ pub fn parse_stat(buf: &[u8]) -> Option<(u32, CommBuf, StatFields)> {
     for slot in f.iter_mut() {
         *slot = it.next()?;
     }
+
+    // RSS (24) ends the required prefix. Skip 25-38, read processor (39),
+    // then skip real-time priority (40) to read scheduling policy (41).
+    // Parse each independently so a bad or missing suffix preserves the row.
+    let processor = it
+        .nth(14)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse::<i32>().ok())
+        .filter(|&cpu| cpu >= 0);
+    let sched_policy = it
+        .nth(1)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok()?.parse::<u8>().ok());
 
     let num = |s: &[u8]| -> Option<u64> {
         // Fast path for unsigned decimal.
@@ -76,6 +88,8 @@ pub fn parse_stat(buf: &[u8]) -> Option<(u32, CommBuf, StatFields)> {
         starttime: num(f[19])?,
         vsize: num(f[20])?,
         rss_pages: num(f[21])?,
+        processor,
+        sched_policy,
     };
 
     Some((pid, comm, fields))
@@ -103,6 +117,8 @@ pub struct StatFields {
     pub starttime: u64,
     pub vsize: u64,
     pub rss_pages: u64,
+    pub processor: Option<i32>,
+    pub sched_policy: Option<u8>,
 }
 
 impl StatFields {
@@ -128,6 +144,19 @@ pub fn fill_row(row: &mut Row, st: &StatFields, page_size: u64) {
     row.virt = st.vsize;
     row.res = st.rss_pages.saturating_mul(page_size);
     row.time_ticks = st.cpu_ticks();
+    row.processor = st.processor.unwrap_or_default();
+    row.sched_policy = st.sched_policy.unwrap_or_default();
+    for (metric, present) in [
+        (Metric::Processor, st.processor.is_some()),
+        (Metric::SchedPolicy, st.sched_policy.is_some()),
+    ] {
+        let status = if present {
+            Availability::Available
+        } else {
+            Availability::ReadError
+        };
+        row.availability.set(metric, status);
+    }
 }
 
 /// Parse `/proc/<pid>/status` for the effective UID and thread count.
@@ -231,9 +260,11 @@ pub fn parse_proc_stat(buf: &[u8]) -> Vec<CpuTimes> {
         if n == 0 {
             continue;
         }
+        // Linux already includes guest ticks in user and guest_nice in nice.
+        // The shared counters and meters sum these as separate segments.
         out.push(CpuTimes {
-            user: vals[0],
-            nice: vals[1],
+            user: vals[0].saturating_sub(vals[8]),
+            nice: vals[1].saturating_sub(vals[9]),
             system: vals[2],
             idle: vals[3],
             iowait: vals[4],
@@ -619,7 +650,9 @@ fn parse_f32(b: &[u8]) -> Option<f32> {
 /// rest are read positionally *after* them, which is safe because the kernel
 /// only ever appends to this line.
 pub fn parse_zram_mm_stat(buf: &[u8], name: &str) -> Option<ZramDevice> {
-    let mut it = buf.split(|b| *b == b' ' || *b == b'\n').filter(|t| !t.is_empty());
+    let mut it = buf
+        .split(|b| *b == b' ' || *b == b'\n')
+        .filter(|t| !t.is_empty());
     let orig = parse_u64(trim_ascii(it.next()?))?;
     let compr = parse_u64(trim_ascii(it.next()?))?;
     let mem_used = parse_u64(trim_ascii(it.next()?))?;
@@ -654,6 +687,46 @@ mod tests {
         assert_eq!(f.starttime, 987_654);
         assert_eq!(f.vsize, 1_048_576);
         assert_eq!(f.rss_pages, 256);
+    }
+
+    #[test]
+    fn scheduling_fields_are_independently_optional_and_range_checked() {
+        let mut prefix = std::str::from_utf8(STAT_TRICKY)
+            .unwrap()
+            .trim_end()
+            .to_owned();
+        // The fixture ends at field 25. Add fields 26-38 before each suffix.
+        for _ in 26..=38 {
+            prefix.push_str(" 0");
+        }
+        for (suffix, processor, policy) in [
+            ("3", Some(3), None),
+            ("3 0 bad", Some(3), None),
+            ("bad 0 2", None, Some(2)),
+            ("-1 0 0", None, Some(0)),
+            ("2147483648 0 200", None, Some(200)),
+            ("7 0 256", Some(7), None),
+            ("18446744073709551616 0 18446744073709551616", None, None),
+        ] {
+            let line = format!("{prefix} {suffix}\n");
+            let (pid, comm, fields) = parse_stat(line.as_bytes()).unwrap();
+            assert_eq!(comm.as_str(), "my ) we(ird comm");
+            let mut row = Row::new(pid);
+            fill_row(&mut row, &fields, 4096);
+            let measured = |metric| row.availability.get(metric).is_available();
+            assert_eq!(
+                measured(Metric::Processor).then_some(row.processor),
+                processor,
+                "{suffix}"
+            );
+            assert_eq!(
+                measured(Metric::SchedPolicy).then_some(row.sched_policy),
+                policy,
+                "{suffix}"
+            );
+            assert_eq!(row.time_ticks, 46);
+            assert_eq!(row.res, 256 * 4096);
+        }
     }
 
     #[test]
@@ -695,6 +768,27 @@ mod tests {
         assert_eq!(v[1].softirq, 3);
         assert_eq!(v[2].irq, 3);
         assert_eq!(v[0].total(), 100 + 10 + 50 + 1000 + 20 + 5 + 5);
+    }
+
+    #[test]
+    fn proc_stat_separates_nice_guest_time_on_each_core() {
+        let times = parse_proc_stat(b"cpu 0 60 0 40 0 0 0 0 0 40\ncpu0 0 60 0 40 0 0 0 0 0 40\n");
+        assert_eq!(times.len(), 2);
+        for cpu in times {
+            assert_eq!(cpu.total(), 100);
+            assert_eq!(cpu.busy(), 60);
+            assert_eq!(cpu.nice, 20);
+            assert_eq!(cpu.guest_nice, 40);
+        }
+    }
+
+    #[test]
+    fn proc_stat_without_guest_counters_keeps_user_and_nice() {
+        let cpu = parse_proc_stat(b"cpu 35 5 10 50 0 0 0 0\n")[0];
+        assert_eq!(cpu.user, 35);
+        assert_eq!(cpu.nice, 5);
+        assert_eq!((cpu.guest, cpu.guest_nice), (0, 0));
+        assert_eq!(cpu.total(), 100);
     }
 
     #[test]
@@ -772,10 +866,16 @@ mod tests {
             assert!(looks_like_whole_disk(disk.as_bytes()), "{disk} is a disk");
         }
         for part in ["sda1", "vda12", "nvme0n1p1", "mmcblk0p2"] {
-            assert!(!looks_like_whole_disk(part.as_bytes()), "{part} is a partition");
+            assert!(
+                !looks_like_whole_disk(part.as_bytes()),
+                "{part} is a partition"
+            );
         }
         for pseudo in ["loop0", "ram0", "zram0", "dm-0", "sr0"] {
-            assert!(!looks_like_whole_disk(pseudo.as_bytes()), "{pseudo} is skipped");
+            assert!(
+                !looks_like_whole_disk(pseudo.as_bytes()),
+                "{pseudo} is skipped"
+            );
         }
     }
 

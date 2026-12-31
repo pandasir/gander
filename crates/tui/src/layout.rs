@@ -56,7 +56,7 @@ use gander_core::system::SystemSnapshot;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-use crate::meters::{put_str, Segment};
+use crate::meters::{put_str, CpuMeter, Segment};
 use crate::theme::Theme;
 
 /// Column widths for the two fixed side panels.
@@ -596,29 +596,7 @@ fn cpu_segments(theme: &Theme, snapshot: &SystemSnapshot) -> Vec<Segment> {
     let Some(d) = snapshot.cpu_delta.first() else {
         return Vec::new();
     };
-    let total = d.total().max(1) as f32;
-    vec![
-        Segment {
-            value: d.nice as f32 / total,
-            color: theme.cpu_nice,
-        },
-        Segment {
-            value: d.user as f32 / total,
-            color: theme.cpu_normal,
-        },
-        Segment {
-            value: d.system as f32 / total,
-            color: theme.cpu_kernel,
-        },
-        Segment {
-            value: (d.irq + d.softirq) as f32 / total,
-            color: theme.cpu_irq,
-        },
-        Segment {
-            value: d.iowait as f32 / total,
-            color: theme.cpu_iowait,
-        },
-    ]
+    CpuMeter::segments_for(theme, d)
 }
 
 /// A labelled bar: `LABEL   value` on one row, a filled track on the next.
@@ -861,7 +839,9 @@ fn last_break_before(chars: &[char], width: usize) -> usize {
 }
 
 fn core_list(row: &Row) -> String {
-    if row.processor < 0 {
+    if !row.availability.get(Metric::Processor).is_available() {
+        "-".to_string()
+    } else if row.processor < 0 {
         "any".to_string()
     } else {
         row.processor.to_string()
@@ -883,6 +863,41 @@ mod tests {
         s.clk_tck = 100;
         s.uptime = 3_725;
         s
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guest_nice_time_has_its_own_share_of_the_cpu_bar() {
+        let mut snapshot = snap(1);
+        snapshot.cpu_delta = gander_core::linux::parse::parse_proc_stat(
+            b"cpu 0 60 0 40 0 0 0 0 0 40\ncpu0 0 60 0 40 0 0 0 0 0 40\n",
+        );
+        let theme = Theme::default();
+        let segments = cpu_segments(&theme, &snapshot);
+        assert_eq!(snapshot.cpu_usage(), 0.6);
+        let active: Vec<_> = segments
+            .iter()
+            .filter(|s| s.value > 0.0)
+            .map(|s| (s.color, s.value))
+            .collect();
+        assert_eq!(active, [(theme.cpu_nice, 0.2), (theme.cpu_guest, 0.4)]);
+
+        let area = Rect::new(0, 0, 10, 1);
+        let mut buf = Buffer::empty(area);
+        draw_track(area, &mut buf, &theme, 0, snapshot.cpu_usage(), &segments);
+        let bar: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(bar, "██████░░░░");
+    }
+
+    #[test]
+    fn inspector_distinguishes_processor_zero_from_a_missing_processor() {
+        let mut row = Row::default_for_test(42);
+        assert_eq!(core_list(&row), "0");
+        row.availability.set(
+            Metric::Processor,
+            gander_core::metrics::Availability::ReadError,
+        );
+        assert_eq!(core_list(&row), "-");
     }
 
     #[test]

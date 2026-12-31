@@ -1,5 +1,6 @@
 use super::*;
 
+/// Which screen has focus. htop's `Panel` stack becomes this enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
     ProcessList,
@@ -173,4 +174,3 @@ pub struct App {
     pub(super) command_width: u16,
     pub(super) info_viewport: usize,
 }
-

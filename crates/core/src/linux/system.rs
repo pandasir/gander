@@ -1,6 +1,7 @@
 //! The Linux sampler: turns `/proc` into a `SystemSnapshot`.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::metrics::{Availability, Metric, MetricAvailability};
@@ -245,7 +246,13 @@ impl Sampler {
     /// row, and duplicating it would make the tree show every process twice.
     /// Threads inherit the process's uid, command line and cgroup, so only the
     /// thread's own `stat` (and therefore its CPU%) is read here.
-    fn read_threads(&mut self, pids: &[Pid], cpu_delta: &[CpuTimes], mem_total: u64, leaders: &[Row]) -> Vec<Row> {
+    fn read_threads(
+        &mut self,
+        pids: &[Pid],
+        cpu_delta: &[CpuTimes],
+        mem_total: u64,
+        leaders: &[Row],
+    ) -> Vec<Row> {
         let root = self.root.clone();
         let page_size = self.page_size;
         let total_delta = cpu_delta.first().map(|d| d.total()).unwrap_or(0);
@@ -284,7 +291,9 @@ impl Sampler {
         let mut out = Vec::with_capacity(stats.len());
         let mut next_threads = HashMap::with_capacity(stats.len());
         for (pid, tid, comm, fields) in stats {
-            let Some(leader) = leaders.get(&pid) else { continue };
+            let Some(leader) = leaders.get(&pid) else {
+                continue;
+            };
             let starttime = fields.starttime;
             let mut row = Row::new(tid);
             row.availability = MetricAvailability::all(Availability::Available);
@@ -343,7 +352,10 @@ impl Sampler {
                 .flags
                 .insert(RowFlags::USERLAND_THREAD)
                 .set(RowFlags::UNKNOWN_UID, !leader.uid_known())
-                .set(RowFlags::STALE_EXE, leader.flags.contains(RowFlags::STALE_EXE));
+                .set(
+                    RowFlags::STALE_EXE,
+                    leader.flags.contains(RowFlags::STALE_EXE),
+                );
             row.nlwp = 1;
 
             out.push(row);
@@ -382,23 +394,7 @@ impl Sampler {
             let (comm, fields) = match result {
                 Ok(stat) => stat,
                 Err(error) => {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        let mut row = Row::new(pid);
-                        row.state = b'?';
-                        row.availability =
-                            MetricAvailability::all(Availability::from_error(&error));
-                        if let Ok(status) = std::fs::read(root.join(pid.to_string()).join("status"))
-                        {
-                            row.uid = super::parse::parse_status_uid(&status).unwrap_or(0);
-                            if let Some(name) = status
-                                .split(|b| *b == b'\n')
-                                .find_map(|line| line.strip_prefix(b"Name:\t"))
-                            {
-                                let _ = row.comm.try_push_str(&String::from_utf8_lossy(name));
-                            }
-                        }
-                        out.push(row);
-                    }
+                    out.extend(failed_stat_row(&root, pid, &error));
                     continue;
                 }
             };
@@ -468,10 +464,9 @@ impl Sampler {
             }
 
             let stable = scan::read_identity(&self.root, pid, starttime, &mut self.cache);
-            row.uid = if stable.uid == u32::MAX { 0 } else { stable.uid };
+            apply_owner(&mut row, stable.uid);
             row.flags = row
                 .flags
-                .set(RowFlags::UNKNOWN_UID, stable.uid == u32::MAX)
                 .set(RowFlags::KERNEL_THREAD, stable.is_kernel_thread);
             row.cmdline = stable.cmdline;
             row.exe = stable.exe;
@@ -526,6 +521,35 @@ impl Sampler {
         }
         out
     }
+}
+
+/// An exited task disappears. Other failures can still leave readable status
+/// fields, independently of the error reported for the resource counters.
+fn failed_stat_row(root: &Path, pid: Pid, error: &io::Error) -> Option<Row> {
+    if error.kind() == io::ErrorKind::NotFound {
+        return None;
+    }
+    let mut row = Row::new(pid);
+    row.state = b'?';
+    row.availability = MetricAvailability::all(Availability::from_error(error));
+    let status = std::fs::read(root.join(pid.to_string()).join("status")).unwrap_or_default();
+    let uid = super::parse::parse_status_uid(&status).unwrap_or(u32::MAX);
+    apply_owner(&mut row, uid);
+    if let Some(name) = status
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Name:\t"))
+    {
+        let _ = row.comm.try_push_str(&String::from_utf8_lossy(name));
+    }
+    Some(row)
+}
+
+/// Linux reserves all-ones for an invalid UID. Keep the numeric placeholder
+/// paired with its availability flag on both the normal and fallback paths.
+fn apply_owner(row: &mut Row, uid: u32) {
+    let unknown = uid == u32::MAX;
+    row.uid = if unknown { 0 } else { uid };
+    row.flags = row.flags.set(RowFlags::UNKNOWN_UID, unknown);
 }
 
 /// Summarise the process table for the `Tasks` meter.
@@ -619,8 +643,27 @@ mod platform_trait_tests {
 }
 
 #[cfg(test)]
-mod task_counter_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn denied_stat_keeps_the_name_and_owner_even_when_running_tests_as_root() {
+        let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/proc"));
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        let row = failed_stat_row(root, 42, &denied).unwrap();
+        assert_eq!(row.pid, 42);
+        assert_eq!(row.comm.as_str(), "my ) we(ird comm");
+        assert!(row.uid_known());
+        assert_eq!(row.uid, 1000);
+        for metric in [
+            Metric::Cpu,
+            Metric::Rss,
+            Metric::Processor,
+            Metric::SchedPolicy,
+        ] {
+            assert_eq!(row.availability.get(metric), Availability::PermissionDenied);
+        }
+    }
 
     #[test]
     fn userland_and_kernel_threads_are_separate() {

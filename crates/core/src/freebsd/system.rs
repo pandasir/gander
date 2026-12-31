@@ -19,12 +19,15 @@
 //! * threads — one sysctl per process, only when thread rows are on screen.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::freebsd::{parse, scan, FreeBsdPlatform};
 use crate::metrics::{Availability, Metric, MetricAvailability};
 use crate::row::{Row, RowFlags};
-use crate::system::{CpuTimes, DiskCounters, MemInfo, NetCounters, SwapInfo, SystemSnapshot};
+use crate::system::{
+    set_thread_cpu, CpuTimes, DiskCounters, MemInfo, NetCounters, SwapInfo, SystemSnapshot,
+};
 use crate::table::{Cache, Stable};
 use crate::Pid;
 
@@ -156,7 +159,6 @@ impl Sampler {
                 }
                 let mut row = Row::new(pid);
                 row.availability = MetricAvailability::all(Availability::Available);
-                row.availability.set(Metric::Cpu, Availability::WarmingUp);
                 row.thread_id = Some(thread.tid as u64);
                 row.tgid = pid;
                 row.is_thread = true;
@@ -194,19 +196,11 @@ impl Sampler {
                 row.comm = parse::comm_buf(&comm);
 
                 let cpu_us = thread.runtime_us;
-                let prev = self.prev_threads.get(&(pid, thread.tid)).copied();
-                if let Some(p) = prev {
-                    if p.start_usec == row.starttime
-                        && interval_secs > 0.0
-                        && cpu_us >= p.runtime_us
-                    {
-                        let delta = (cpu_us - p.runtime_us) as f64 / 1e6;
-                        row.percent_cpu = (delta / interval_secs * 100.0) as f32;
-                        let cap = self.cpu_count as f32 * 100.0;
-                        row.percent_cpu = row.percent_cpu.min(cap);
-                        row.availability.set(Metric::Cpu, Availability::Available);
-                    }
-                }
+                let prev = self
+                    .prev_threads
+                    .get(&(pid, thread.tid))
+                    .map(|p| (p.start_usec, p.runtime_us));
+                set_thread_cpu(&mut row, prev, cpu_us, interval_secs * 1e6, self.cpu_count);
                 next_prev.insert(
                     (pid, thread.tid),
                     PrevThread {
@@ -258,9 +252,9 @@ impl Sampler {
         }
         let mut stable = Stable::default();
         if self.read_identity {
-            stable.cmdline = scan::cmdline(kp.pid).map(String::into_boxed_str);
-            stable.exe = scan::exe_path(kp.pid).map(String::into_boxed_str);
-            stable.cwd = scan::cwd_path(kp.pid).map(String::into_boxed_str);
+            stable.cmdline = scan::cmdline(kp.pid).map(Arc::from);
+            stable.exe = scan::exe_path(kp.pid).map(Arc::from);
+            stable.cwd = scan::cwd_path(kp.pid).map(Arc::from);
         }
         // Session, pgrp, tpgid and the tty arrive in the process list, so they
         // need no caching; they are here only because `Stable` is the shared
@@ -605,6 +599,10 @@ impl crate::PlatformSampler for Sampler {
 
     fn set_scan_options(&mut self, opts: crate::ScanOptions) {
         self.show_threads = opts.threads;
+        if !opts.threads {
+            // Process-only scans advance the clock without reading thread counters.
+            self.prev_threads.clear();
+        }
         // `smaps`, `gpu` and `delayacct` are Linux-only reads; FreeBSD has no
         // `/proc/<pid>/smaps_rollup`, no `drm-usage-stats` in `fdinfo` and no
         // `TASKSTATS` family, so a request for them changes nothing here rather
@@ -620,6 +618,40 @@ impl crate::PlatformSampler for Sampler {
 mod tests {
     use super::*;
     use crate::PlatformSampler;
+
+    #[test]
+    fn thread_sampling_toggle_resets_only_thread_history() {
+        let mut sampler = Sampler::new();
+        let enabled = crate::ScanOptions::none().with_threads(true);
+        sampler.set_scan_options(enabled);
+        let at = Instant::now();
+        sampler.prev_at = Some(at);
+        sampler.prev_rows.insert(
+            7,
+            PrevRow {
+                start_usec: 10,
+                runtime_us: 500,
+            },
+        );
+        sampler.prev_threads.insert(
+            (7, 42),
+            PrevThread {
+                start_usec: 10,
+                runtime_us: 250,
+            },
+        );
+
+        sampler.set_scan_options(enabled);
+        assert_eq!(sampler.prev_threads.len(), 1);
+        for _ in 0..2 {
+            sampler.set_scan_options(crate::ScanOptions::none());
+            assert!(sampler.prev_threads.is_empty());
+        }
+        sampler.set_scan_options(enabled);
+        assert!(sampler.prev_threads.is_empty());
+        assert_eq!(sampler.prev_at, Some(at));
+        assert_eq!(sampler.prev_rows[&7].runtime_us, 500);
+    }
 
     #[test]
     fn userland_and_kernel_threads_are_separate() {

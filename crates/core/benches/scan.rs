@@ -41,20 +41,28 @@ fn main() {
         });
     }
 
-    let live = Path::new("/proc");
-    if live.exists() {
-        let mut sampler = Sampler::new(live);
+    for threads in [false, true] {
+        let mut sampler = gander_core::Sampler::default();
+        sampler.set_scan_options(gander_core::ScanOptions::none().with_threads(threads));
+        let (_, rows) = sampler.sample();
+        let thread_rows = rows.iter().filter(|r| r.is_thread).count();
+        let processes = rows.len() - thread_rows;
+        drop(rows);
+        println!(
+            "{}: threads={threads} processes={processes} thread_rows={thread_rows}",
+            gander_core::Sampler::backend_name()
+        );
 
-        sampler.use_rayon = false;
-        bench("live /proc scan (sequential)", 200, || {
+        #[cfg(target_os = "linux")]
+        {
+            sampler.use_rayon = false;
+            bench("live scan (sequential)", 200, || {
+                black_box(sampler.sample());
+            });
+            sampler.use_rayon = true;
+        }
+        bench("live scan (default)", 200, || {
             black_box(sampler.sample());
         });
-
-        sampler.use_rayon = true;
-        bench("live /proc scan (rayon)", 200, || {
-            black_box(sampler.sample());
-        });
-    } else {
-        println!("live /proc scan: skipped (no /proc on this host)");
     }
 }

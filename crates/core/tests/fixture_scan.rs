@@ -8,8 +8,9 @@
 
 use std::path::Path;
 
-use gander_core::linux::system::Sampler;
-use gander_core::row::RowFlags;
+use gander_core::linux::{scan, system::Sampler};
+use gander_core::metrics::{Availability, Metric};
+use gander_core::row::{Field, RowFlags};
 use gander_core::table::{self, Dir, Filter, ProcTable, Sort, Visibility};
 use gander_core::PlatformSampler;
 
@@ -288,7 +289,10 @@ impl CpuFixture {
             host.push_str(&line(&format!("cpu{core}"), user_per_core, idle_per_core));
         }
         std::fs::write(self.0.join("stat"), host).unwrap();
+        self.write_task_ticks(task_ticks);
+    }
 
+    fn write_task_ticks(&self, task_ticks: u64) {
         let original = std::fs::read_to_string(fixture_root().join("42/stat")).unwrap();
         let end_comm = original.rfind(')').unwrap() + 1;
         let mut fields: Vec<_> = original[end_comm..]
@@ -317,6 +321,60 @@ impl Drop for CpuFixture {
 }
 
 #[test]
+fn stat_reads_reuse_long_and_short_paths_after_failures() {
+    use std::{fs, io::ErrorKind};
+
+    let fixture = CpuFixture::new();
+    let long = fixture.0.join("a".repeat(200)).join("b".repeat(200));
+    let mut large = include_bytes!("fixtures/proc/42/stat").to_vec();
+    large.resize(8192, b' ');
+    for root in [long.as_path(), fixture.0.as_path()] {
+        fs::create_dir_all(root.join("42/task/43")).unwrap();
+        let process = root.join("42/stat");
+        let thread = root.join("42/task/43/stat");
+        fs::write(&process, &large).unwrap();
+        fs::write(
+            &thread,
+            "43 (t) S 1 42 42 0 -1 0 0 0 0 0 2 3 0 0 20 0 1 0 1001 4096 1",
+        )
+        .unwrap();
+
+        let (name, fields) = scan::read_stat_checked(root, 42).unwrap();
+        assert_eq!(name.as_str(), "my ) we(ird comm");
+        assert_eq!(fields.cpu_ticks(), 154);
+        assert!(scan::is_same_process(root, 42, 999));
+        let (name, fields) = scan::read_thread_stat(root, 42, 43).unwrap();
+        assert_eq!(name.as_str(), "t");
+        assert_eq!((fields.cpu_ticks(), fields.starttime), (5, 1001));
+
+        fs::write(&process, "42 ").unwrap();
+        assert_eq!(
+            scan::read_stat_checked(root, 42).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(!scan::is_same_process(root, 42, 999));
+        fs::remove_file(&process).unwrap();
+        assert_eq!(
+            scan::read_stat_checked(root, 42).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        fs::remove_file(&thread).unwrap();
+        assert!(scan::read_thread_stat(root, 42, 43).is_none());
+
+        fs::write(
+            &process,
+            "42 (new) R 1 42 42 0 -1 0 0 0 0 0 77 0 0 0 20 0 1 0 2000 4096 2",
+        )
+        .unwrap();
+        let (name, fields) = scan::read_stat(root, 42).unwrap();
+        assert_eq!(name.as_str(), "new");
+        assert_eq!(fields.cpu_ticks(), 77);
+        assert!(!scan::is_same_process(root, 42, 999));
+        assert!(scan::is_same_process(root, 42, 2000));
+    }
+}
+
+#[test]
 fn advancing_fixture_scales_one_busy_core_to_one_hundred_percent() {
     let fixture = CpuFixture::new();
     fixture.write(2, 100, 100, 500);
@@ -325,6 +383,61 @@ fn advancing_fixture_scales_one_busy_core_to_one_hundred_percent() {
     fixture.write(2, 150, 150, 600);
     assert_eq!(fixture.cpu(&mut sampler), 100.0);
     assert_eq!(fixture.cpu(&mut sampler), 0.0, "unchanged counters");
+}
+
+#[test]
+fn one_busy_guest_core_counts_once_for_the_host_and_task() {
+    let fixture = CpuFixture::new();
+    fixture.write(2, 100, 100, 500);
+    let mut sampler = Sampler::new(&fixture.0);
+    sampler.sample();
+
+    // CPU 0 spends 100 ticks in a guest, CPU 1 spends 100 ticks idle.
+    std::fs::write(
+        fixture.0.join("stat"),
+        "cpu 300 0 0 300 0 0 0 0 100 0\n\
+         cpu0 200 0 0 100 0 0 0 0 100 0\n\
+         cpu1 100 0 0 200 0 0 0 0 0 0\n",
+    )
+    .unwrap();
+    fixture.write_task_ticks(600);
+    let (snapshot, rows) = sampler.sample();
+    assert_eq!(snapshot.cpu_count(), 2);
+    assert_eq!(snapshot.cpu_delta[0].total(), 200);
+    assert_eq!(snapshot.cpu_delta[1].total(), 100);
+    assert_eq!(snapshot.cpu_delta[1].guest, 100);
+    assert_eq!(snapshot.cpu_delta[1].user, 0);
+    assert_eq!(snapshot.cpu_delta[2].idle, 100);
+    assert_eq!(snapshot.cpu_usage(), 0.5);
+    let task = &rows[0];
+    assert_eq!(task.availability.get(Metric::Cpu), Availability::Available);
+    assert_eq!(task.percent_cpu, 100.0);
+    assert_eq!(task.percent_cpu / snapshot.cpu_count() as f32, 50.0);
+}
+
+#[test]
+fn short_stat_keeps_cpu_and_rss_but_lacks_scheduling_fields() {
+    let fixture = CpuFixture::new();
+    fixture.write(2, 100, 100, 500);
+    let mut sampler = Sampler::new(&fixture.0);
+    sampler.sample();
+    fixture.write(2, 150, 150, 600);
+    // End immediately after field 24 (RSS), including a tricky command name.
+    std::fs::write(
+        fixture.0.join("42/stat"),
+        "42 (my ) we(ird comm) R 1 42 42 0 -1 4194560 512 7 0 0 600 0 0 0 20 0 4 0 999 1048576 256\n",
+    )
+    .unwrap();
+    let (snapshot, rows) = sampler.sample();
+    let task = &rows[0];
+    assert_eq!(task.comm.as_str(), "my ) we(ird comm");
+    assert_eq!(task.availability.get(Metric::Cpu), Availability::Available);
+    assert_eq!(task.percent_cpu, 100.0);
+    assert_eq!(task.availability.get(Metric::Rss), Availability::Available);
+    assert_eq!(task.res, 256 * snapshot.page_size);
+    for field in [Field::Processor, Field::SchedPolicy] {
+        assert_eq!(task.availability.field(field), Availability::ReadError);
+    }
 }
 
 #[test]
@@ -359,7 +472,6 @@ fn advancing_fixture_resets_the_interval_when_cpu_topology_changes() {
 
 #[test]
 fn metric_validity_tracks_regression_reuse_and_partial_read_failure() {
-    use gander_core::metrics::{Availability, Metric};
     let fixture = CpuFixture::new();
     fixture.write(2, 100, 100, 500);
     let mut sampler = Sampler::new(&fixture.0);
@@ -395,6 +507,16 @@ fn metric_validity_tracks_regression_reuse_and_partial_read_failure() {
         rows[0].availability.get(Metric::Cpu),
         Availability::WarmingUp
     );
+    std::fs::write(&path, "42 ").unwrap();
+    let (_, rows) = sampler.sample();
+    let failed = &rows[0];
+    assert_eq!(failed.pid, 42);
+    assert_eq!(failed.comm.as_str(), "my ) we(ird comm");
+    assert_eq!(failed.uid, 1000);
+    assert_eq!((failed.starttime, failed.time_ticks, failed.res), (0, 0, 0));
+    for metric in [Metric::Cpu, Metric::Time, Metric::Rss] {
+        assert_eq!(failed.availability.get(metric), Availability::ReadError);
+    }
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let (_, rows) = sampler.sample();

@@ -6,7 +6,7 @@
 //! | Need | Source |
 //! |---|---|
 //! | Process list | `sysctl(KERN_PROC_ALL)` → `kinfo_proc[]` |
-//! | Per-process CPU, memory, threads | `proc_pidinfo(PROC_PIDTASKINFO)` |
+//! | Per-process CPU, memory, threads | `PROC_PIDTASKALLINFO` with `PROC_PIDTASKINFO` fallback |
 //! | uid, ppid, state, start time | `kinfo_proc` |
 //! | Executable path | `proc_pidpath` |
 //! | Command line | `sysctl(KERN_PROCARGS2)` |
@@ -22,10 +22,9 @@
 // warnings are silenced here once, with intent.
 #![allow(deprecated)]
 
-//! CPU% needs two samples, and the denominator is wall-clock time, not tick
-//! deltas: `proc_taskinfo` reports nanoseconds. htop does the same:
-//! `darwin/DarwinProcess.c` divides the nanosecond delta by the sampling
-//! interval.
+//! Process counters are Mach ticks and thread counters are nanoseconds.
+//! The sampler converts the former before dividing the CPU time delta by
+//! the elapsed wall-clock interval.
 
 pub mod kinfo;
 pub mod parse;
