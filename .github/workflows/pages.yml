@@ -33,11 +33,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,7 +83,7 @@ jobs:
           cp -f site-src/site/61dfc108afd102fcd90caee0b0ff0af4.txt repo-tree/
           for f in index.html vs-htop.html vs-btop.html vs-bottom.html \
                    htop-for-macos.html htop-for-freebsd.html json-process-list.html \
-                   site.css analytics.js \
+                   site.css site.js analytics.js \
                    robots.txt sitemap.xml llms.txt \
                    screenshot-panels.png screenshot-htop.png screenshot-tree.png \
                    social-preview.png demo.gif demo.webm demo.mp4 \
@@ -143,5 +140,13 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: repo-tree
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4

@@ -523,15 +523,13 @@ jobs:
   # assembled here rather than committed to the repo branch, so editing it does
   # not mean hand-editing a generated branch, and the screenshots have exactly one
   # copy in git.
-  deploy-pages:
+  build-pages:
     needs: publish-repo
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -585,7 +583,7 @@ jobs:
           # that the version in the page matches the tag being released.
           for f in index.html vs-htop.html vs-btop.html vs-bottom.html \
                    htop-for-macos.html htop-for-freebsd.html json-process-list.html \
-                   site.css analytics.js \
+                   site.css site.js analytics.js \
                    robots.txt sitemap.xml llms.txt \
                    screenshot-panels.png screenshot-htop.png screenshot-tree.png \
                    social-preview.png demo.gif demo.webm demo.mp4 \
@@ -610,6 +608,17 @@ jobs:
       - uses: actions/upload-pages-artifact@v3
         with:
           path: repo-tree
+
+  deploy-pages:
+    needs: build-pages
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - id: deployment
         uses: actions/deploy-pages@v4
 
