@@ -21,6 +21,7 @@ Allow: /zh-CN/
 Allow: /ja/
 Allow: /ko/
 Allow: /site.css
+Allow: /site.js
 Allow: /analytics.js
 Allow: /screenshot-
 Allow: /demo.

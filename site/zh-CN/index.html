@@ -58,6 +58,7 @@
 }
 </script>
 <script src="../analytics.js" defer></script>
+<script src="../site.js" defer></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -99,66 +100,221 @@
 </head>
 <body>
 
+<nav class="topbar" aria-label="主导航">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html">
+      <span class="brand-cursor" aria-hidden="true"></span>gander<span class="brand-ver">0.6.7</span>
+    </a>
+    <div class="nav-links">
+      <a href="#what">特性</a>
+      <a href="#layouts">视图</a>
+      <a href="#compare">对比</a>
+      <a href="vs-htop.html">vs htop</a>
+      <a href="json-process-list.html">--json</a>
+      <a href="#install">安装</a>
+    </div>
+    <div class="nav-right">
+      <button type="button" class="theme-btn" data-theme-toggle data-label-light="浅色 Paper" data-label-dark="深色终端" aria-label="切换配色主题">
+        <span class="theme-dot" aria-hidden="true"></span>
+        <span data-theme-label>浅色 Paper</span>
+      </button>
+      <a class="nav-btn" href="https://github.com/pandasir/gander">GitHub</a>
+    </div>
+  </div>
+</nav>
+
 <div class="wrap">
-<header>
+<header class="hero">
   <nav class="lang" aria-label="语言">
     <a lang="en" hreflang="en" href="../">English</a>
     <span aria-current="true">简体中文</span>
     <a lang="ja" hreflang="ja" href="../ja/">日本語</a>
     <a lang="ko" hreflang="ko" href="../ko/">한국어</a>
   </nav>
-  <h1>gander<span class="ver">0.6.7</span></h1>
-  <p class="lede">一个用 Rust 编写的跨平台交互式进程查看器,支持 Linux、macOS 和 FreeBSD。</p>
-  <p class="sub">它读取的数据和 htop 相同,沿用 htop 的按键,并把选中进程的细节放在列表旁边;htop 把它们放在另一块屏幕上。</p>
-  <div class="cta">
-    <a class="btn primary" href="https://github.com/pandasir/gander/releases">下载</a>
-    <a class="btn" href="https://github.com/pandasir/gander">GitHub 源码</a>
-    <a class="btn" href="#install">安装</a>
+
+  <div class="hero-kicker">
+    <span>RUST 1.89+</span><span class="sep">/</span>
+    <span>LINUX · MACOS · FREEBSD</span><span class="sep">/</span>
+    <span>无 NCURSES 依赖</span><span class="sep">/</span>
+    <span>GPL-2.0</span>
   </div>
+
+  <div class="hero-grid">
+    <div>
+      <h1>gander<span class="ver">0.6.7</span></h1>
+      <p class="lede">一个用 Rust 编写的跨平台交互式进程查看器,支持 Linux、macOS 和 FreeBSD。</p>
+      <p class="sub">它读取的数据和 htop 相同,沿用 htop 的按键,并把选中进程的细节放在列表旁边;htop 把它们放在另一块屏幕上。</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/pandasir/gander/releases">下载</a>
+        <a class="btn" href="https://github.com/pandasir/gander">GitHub 源码</a>
+        <a class="btn" href="#install">安装</a>
+      </div>
+    </div>
+
+    <div class="hero-install-box">
+      <div class="install-tabs-mini" data-hero-tabs="heroCmd">
+        <button type="button" class="active" data-cmd="brew install pandasir/tap/gander">brew</button>
+        <button type="button" data-cmd="cargo install gander-bin">cargo</button>
+        <button type="button" data-cmd="sudo apt install gander">apt</button>
+        <button type="button" data-cmd="sudo dnf install gander">dnf</button>
+      </div>
+      <div class="install-cmd-row">
+        <code><span class="prompt">$</span><span id="heroCmd">brew install pandasir/tap/gander</span></code>
+        <button type="button" class="copy-btn" data-copy-target="heroCmd" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <div class="hero-install-foot">
+        <span>提供签名软件源与静态包</span>
+        <a href="#install">查看全部平台 →</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="workbench" id="workbench">
+    <div class="wb-bar">
+      <div class="wb-title">
+        <span class="wb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>gander — panels 实时交互预览</span>
+      </div>
+      <div class="wb-hint">点击进程行或按 <kbd>↑</kbd> <kbd>↓</kbd> <kbd>t</kbd> <kbd>L</kbd> <kbd>/</kbd> 体验</div>
+      <div class="wb-mode-switch">
+        <button type="button" class="active" id="modeInteractive">在线交互</button>
+        <button type="button" id="modeVideo">实机录屏</button>
+      </div>
+    </div>
+
+    <div id="tuiContainer" class="tui-screen">
+      <div class="tui-filter-bar" id="filterBar">
+        <span style="color:#d4e157">FILTER:</span>
+        <input type="text" id="filterInput" placeholder="输入例如 rust|node|chrome" autocomplete="off" aria-label="过滤模拟进程">
+        <span id="filterCount" style="color:#9c8a7b;font-size:11px"></span>
+        <button type="button" class="fkey" id="clearFilterBtn">Esc 清除</button>
+      </div>
+
+      <div class="tui-htop-header" id="htopHeader">
+        <div>
+          <div class="meter-lbl"><span>Avg CPU</span><b>35.5%</b></div>
+          <div class="bar-track" style="margin-bottom:6px"><div class="bar-seg-a" style="width:24%"></div><div class="bar-seg-b" style="width:12%"></div></div>
+          <div class="meter-lbl"><span>Mem</span><b>6.2G / 8.0G</b></div>
+          <div class="bar-track"><div class="bar-seg-d" style="width:52%"></div><div class="bar-seg-c" style="width:24%"></div></div>
+        </div>
+        <div class="sys-kv">
+          <span>Tasks</span><strong>418 procs, 3 running, 2091 thr</strong>
+          <span>Load</span><strong>2.82 3.34 3.30</strong>
+          <span>Uptime</span><strong>4d 3h 18m</strong>
+        </div>
+      </div>
+
+      <div class="tui-body" id="tuiBody">
+        <aside class="tui-left" aria-label="模拟系统指标">
+          <div>
+            <div class="meter-lbl"><span>CPU</span><b>35.5%</b></div>
+            <div class="bar-track"><div class="bar-seg-a" style="width:26%"></div><div class="bar-seg-b" style="width:10%"></div></div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>8 cores</span><span></span></div>
+            <div class="core-grid">
+              <div class="core-col"><i style="height:68%"></i></div>
+              <div class="core-col"><i style="height:42%"></i></div>
+              <div class="core-col"><i style="height:82%;background:#fb7185"></i></div>
+              <div class="core-col"><i style="height:28%"></i></div>
+              <div class="core-col"><i style="height:54%"></i></div>
+              <div class="core-col"><i style="height:36%"></i></div>
+              <div class="core-col"><i style="height:48%"></i></div>
+              <div class="core-col"><i style="height:22%"></i></div>
+            </div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>MEM</span><b>6.2G/8.0G</b></div>
+            <div class="bar-track"><div class="bar-seg-d" style="width:55%"></div><div class="bar-seg-c" style="width:22%"></div></div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>SWP</span><b>3.7G/5.0G</b></div>
+            <div class="bar-track"><div class="bar-seg-a" style="width:74%"></div></div>
+          </div>
+          <div class="sys-kv">
+            <span>LOAD</span><strong>2.82 3.34</strong>
+            <span>UP</span><strong>4d 3h</strong>
+            <span>TASKS</span><strong>418</strong>
+            <span>RUN</span><strong>3</strong>
+            <span>THR</span><strong>2091</strong>
+          </div>
+        </aside>
+
+        <div class="tui-mid">
+          <div class="tui-thead">
+            <span>PID</span><span>USER</span><span>CPU%</span><span>MEM%</span><span>TIME+</span><span>COMMAND</span>
+          </div>
+          <div class="tui-rows" id="tuiRows"></div>
+        </div>
+
+        <aside class="tui-right" id="tuiInspector" aria-label="模拟进程检视面板"></aside>
+      </div>
+
+      <pre class="tui-json-view" id="tuiJson"></pre>
+
+      <div class="tui-foot">
+        <div class="fkey-group">
+          <button type="button" class="fkey active" id="btnPanels"><b>L</b>panels</button>
+          <button type="button" class="fkey" id="btnHtop"><b>L</b>htop</button>
+          <button type="button" class="fkey" id="btnTree"><b>t</b>tree</button>
+          <button type="button" class="fkey" id="btnFilter"><b>/</b>filter</button>
+          <button type="button" class="fkey" id="btnJson"><b>--json</b>batch</button>
+        </div>
+        <span class="tui-status" id="tuiStatus">layout: panels · 右侧检视面板实时跟随</span>
+      </div>
+    </div>
+
+    <div id="videoContainer" class="tui-video-view">
+      <video controls muted loop playsinline width="1200" height="570" poster="../screenshot-panels.png">
+        <source src="../demo.webm" type="video/webm">
+        <source src="../demo.mp4" type="video/mp4">
+      </video>
+    </div>
+  </div>
+  <p class="wb-caption">可直接操作上方模拟终端,或切到实机录屏:一个过滤器收窄列表,检视面板跟着光标往下走,<code>t</code> 折叠成树状视图,<code>L</code> 切到全宽的 htop 排布。</p>
 </header>
-
-<figure>
-  <video controls muted loop playsinline autoplay width="1200" height="570" poster="../screenshot-panels.png">
-    <source src="../demo.webm" type="video/webm">
-    <source src="../demo.mp4" type="video/mp4">
-  </video>
-  <figcaption>gander 的十秒钟:一个过滤器收窄列表,检视面板跟着光标往下走,<code>t</code> 折叠成树状视图,<code>L</code> 切到全宽的 htop 排布。</figcaption>
-</figure>
-
-<figure>
-  <img src="../screenshot-panels.png" width="1600" height="760"
-       alt="gander 的 panels 布局:左侧是系统栏,中间是进程表,右侧的检视面板显示选中进程的命令行、状态、内存和运行时间。">
-  <figcaption><code>panels</code> 布局,gander 打开时的默认样子。按 <code>L</code> 切到经典的全宽 htop 排布。</figcaption>
-</figure>
 </div>
 
 <section id="what">
 <div class="wrap">
-  <h2>它能做什么</h2>
+  <div class="sec-head">
+    <h2>它能做什么</h2>
+    <p class="sec-sub">保留 htop 的肌肉记忆,把检视面板搬到表格旁边。</p>
+  </div>
   <p>gander 显示系统里正在运行什么、各自消耗多少。它支持 Linux、macOS 和 FreeBSD,沿用 htop 的大部分按键,已经在你手指上的键继续有效。</p>
 
-  <div class="grid">
-    <div class="card">
+  <div class="bento">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">01 / LIVE INSPECTOR</span>
       <h3>检视面板跟着光标走</h3>
       <p>选中一行,右侧面板随即填入:命令行、状态、内存、运行时间、用户、线程数。</p>
     </div>
-    <div class="card">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">02 / OFF-THREAD SAMPLING</span>
       <h3>采样不在渲染路径上</h3>
       <p>后台线程负责采样,渲染端只读快照。机器最忙、正是你盯着看的时候,表格也不会卡顿。</p>
     </div>
-    <div class="card">
-      <h3>htop 的设置跟着走</h3>
-      <p><code>--import-htoprc</code> 读取现有的 <code>htoprc</code>,<code>--save</code> 把它写成 gander 自己的 TOML。你调好的列和排序都搬得过来。</p>
-    </div>
-    <div class="card">
+    <div class="bento-cell span-8">
+      <span class="bento-tag">03 / BATCH MODE</span>
       <h3>不开 TUI 也能用</h3>
       <p><code>--json</code>、<code>-n</code>、<code>--sort</code>、<code>--filter</code> 和 <code>--limit</code> 输出进程行后直接退出,不用再从 curses 屏幕里抠数据。字段说明和 jq 示例见<a href="json-process-list.html">批处理模式页</a>。</p>
+      <pre class="mini-code"><span class="dim">$</span> gander --json --sort PERCENT_MEM --limit 3 | jq '.processes[] | {pid, comm, mem_pct}'
+<span class="hi">{ "pid": 9813, "comm": "rust-analyzer", "mem_pct": 6.4 }</span></pre>
     </div>
-    <div class="card">
+    <div class="bento-cell span-4">
+      <span class="bento-tag">04 / MIGRATION</span>
+      <h3>htop 的设置跟着走</h3>
+      <p><code>--import-htoprc</code> 读取现有的 <code>htoprc</code>,<code>--save</code> 把它写成 gander 自己的 TOML。你调好的列和排序都搬得过来。</p>
+      <pre class="mini-code"><span class="dim">$</span> gander --import-htoprc \
+  ~/.config/htop/htoprc --save</pre>
+    </div>
+    <div class="bento-cell span-6">
+      <span class="bento-tag">05 / LINUX TELEMETRY</span>
       <h3>Linux 上能读的更多</h3>
       <p>PSS/EPSS、PSI、zram/zswap、GPU、延迟统计和容器识别可作为可选列或表头 meter,从 <code>/proc</code> 和 <code>/sys</code> 读取。</p>
     </div>
-    <div class="card">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">06 / ZERO NCURSES</span>
       <h3>不用装 ncurses</h3>
       <p>渲染用 ratatui 和 crossterm。构建前不需要装开发头文件,也没有要链接的终端库。</p>
     </div>
@@ -168,96 +324,193 @@
 
 <section id="layouts">
 <div class="wrap">
-  <h2>同一台机器的三种看法</h2>
-  <div class="shot3">
-    <div>
-      <a href="../screenshot-panels.png" target="_blank" rel="noopener" aria-label="查看 panels 布局原图(在新标签页中打开)">
-        <img src="../screenshot-panels.png" width="1600" height="760" loading="lazy" alt="panels 布局:选中一个进程,右侧检视面板显示它的细节。">
-        <span><code>panels</code> —— 默认布局</span>
-        <span class="shot-action">查看原图(新标签页)</span>
-      </a>
+  <div class="sec-head">
+    <h2>同一台机器的三种看法</h2>
+    <p class="sec-sub">真实终端截图,点击图片可放大查看。</p>
+  </div>
+
+  <div class="shot-tabs" id="shotTabs">
+    <button type="button" class="shot-tab active" data-src="../screenshot-panels.png" data-cap="panels 布局,gander 打开时的默认样子。按 L 切到经典的全宽 htop 排布。">panels —— 默认布局</button>
+    <button type="button" class="shot-tab" data-src="../screenshot-tree.png" data-cap="树状视图(t):进程嵌在各自父进程之下,检视面板仍固定在右侧。">t —— 树状视图</button>
+    <button type="button" class="shot-tab" data-src="../screenshot-htop.png" data-cap="htop 布局(L):顶部一排横向仪表,下方是全宽进程表。">L —— htop 布局</button>
+  </div>
+
+  <div class="shot-stage">
+    <img id="shotImg" src="../screenshot-panels.png" width="1600" height="760"
+         alt="gander 的 panels 布局:左侧是系统栏,中间是进程表,右侧的检视面板显示选中进程的命令行、状态、内存和运行时间。">
+    <div class="shot-stage-bar">
+      <span id="shotCap">panels 布局,gander 打开时的默认样子。按 L 切到经典的全宽 htop 排布。</span>
+      <button type="button" class="copy-btn" id="openLightboxBtn">放大查看 ⤢</button>
     </div>
-    <div>
-      <a href="../screenshot-tree.png" target="_blank" rel="noopener" aria-label="查看进程树原图(在新标签页中打开)">
-        <img src="../screenshot-tree.png" width="1600" height="760" loading="lazy" alt="树状视图:进程嵌在各自父进程之下,检视面板仍固定在右侧。">
-        <span><code>t</code> —— 树状视图</span>
-        <span class="shot-action">查看原图(新标签页)</span>
-      </a>
-    </div>
-    <div>
-      <a href="../screenshot-htop.png" target="_blank" rel="noopener" aria-label="查看 htop 布局原图(在新标签页中打开)">
-        <img src="../screenshot-htop.png" width="1600" height="760" loading="lazy" alt="htop 布局:顶部一排横向仪表,下方是全宽进程表。">
-        <span><code>L</code> —— htop 布局</span>
-        <span class="shot-action">查看原图(新标签页)</span>
-      </a>
-    </div>
+  </div>
+
+  <div class="shot-strip">
+    <a class="shot-thumb active" href="../screenshot-panels.png" data-src="../screenshot-panels.png" data-cap="panels 布局,gander 打开时的默认样子。按 L 切到经典的全宽 htop 排布。">
+      <img src="../screenshot-panels.png" width="1600" height="760" loading="lazy" alt="panels 布局:选中一个进程,右侧检视面板显示它的细节。">
+      <span><code>panels</code> —— 默认布局</span>
+    </a>
+    <a class="shot-thumb" href="../screenshot-tree.png" data-src="../screenshot-tree.png" data-cap="树状视图(t):进程嵌在各自父进程之下,检视面板仍固定在右侧。">
+      <img src="../screenshot-tree.png" width="1600" height="760" loading="lazy" alt="树状视图:进程嵌在各自父进程之下,检视面板仍固定在右侧。">
+      <span><code>t</code> —— 树状视图</span>
+    </a>
+    <a class="shot-thumb" href="../screenshot-htop.png" data-src="../screenshot-htop.png" data-cap="htop 布局(L):顶部一排横向仪表,下方是全宽进程表。">
+      <img src="../screenshot-htop.png" width="1600" height="760" loading="lazy" alt="htop 布局:顶部一排横向仪表,下方是全宽进程表。">
+      <span><code>L</code> —— htop 布局</span>
+    </a>
   </div>
 </div>
 </section>
 
 <section id="compare">
 <div class="wrap">
-  <h2>和其他进程查看器比起来怎么样</h2>
-  <table>
-    <thead>
-      <tr><th></th><th class="c">gander</th><th class="c">htop</th><th class="c">btop</th><th class="c">bottom</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>Linux / macOS / FreeBSD</td><td class="c yes">三个平台,全部支持</td><td class="c yes">三个平台,全部支持</td><td class="c yes">三个平台,CI 中构建</td><td class="c">FreeBSD 非官方</td></tr>
-      <tr><td>沿用 htop 的按键</td><td class="c yes">是</td><td class="c no">—</td><td class="c no">否</td><td class="c no">否</td></tr>
-      <tr><td>导入现有的 <code>htoprc</code></td><td class="c yes">是</td><td class="c no">—</td><td class="c no">否</td><td class="c no">否</td></tr>
-      <tr><td>选中进程留在屏幕上,细节可见</td><td class="c yes">是</td><td class="c no">否</td><td class="c no">否</td><td class="c no">否</td></tr>
-      <tr><td>不是 htop 的那种布局</td><td class="c"><code>panels</code></td><td class="c no">—</td><td class="c yes">有</td><td class="c yes">有</td></tr>
-      <tr><td><code>--json</code> 批处理模式</td><td class="c yes">有</td><td class="c no">无</td><td class="c no">无</td><td class="c no">无</td></tr>
-    </tbody>
-  </table>
+  <div class="sec-head">
+    <h2>和其他进程查看器比起来怎么样</h2>
+    <p class="sec-sub">与 htop、btop、bottom 并排对比。</p>
+  </div>
+
+  <div class="vs-visual">
+    <div class="vs-card">
+      <span class="vs-badge">htop / btop / bottom</span>
+      <p style="margin:0;color:var(--dim);font-size:14px">全宽列表平铺所有进程,选中进程的细节藏在第二个界面里或根本没有。</p>
+      <div class="wireframe wire-htop">
+        <div class="wbox">顶部横向仪表</div>
+        <div class="wbox">全宽进程表(查细节需切屏离开列表)</div>
+      </div>
+    </div>
+    <div class="vs-card good">
+      <span class="vs-badge">gander · panels</span>
+      <p style="margin:0;color:var(--dim);font-size:14px">检视面板固定在表格右侧,光标移到哪一行细节就更新到哪一行。</p>
+      <div class="wireframe wire-gander">
+        <div class="wbox">CPU<br>MEM<br>SWP</div>
+        <div class="wbox">进程表<br>→ 光标选中</div>
+        <div class="wbox hi">实时检视面板<br>CMD · MEM · THR</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th></th><th class="c gander-col">gander</th><th class="c">htop</th><th class="c">btop</th><th class="c">bottom</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Linux / macOS / FreeBSD</td><td class="c gander-col yes">三个平台,全部支持</td><td class="c yes">三个平台,全部支持</td><td class="c yes">三个平台,CI 中构建</td><td class="c">FreeBSD 非官方</td></tr>
+        <tr><td>沿用 htop 的按键</td><td class="c gander-col yes">是</td><td class="c no">—</td><td class="c no">否</td><td class="c no">否</td></tr>
+        <tr><td>导入现有的 <code>htoprc</code></td><td class="c gander-col yes">是</td><td class="c no">—</td><td class="c no">否</td><td class="c no">否</td></tr>
+        <tr><td>选中进程留在屏幕上,细节可见</td><td class="c gander-col yes">是</td><td class="c no">否</td><td class="c no">否</td><td class="c no">否</td></tr>
+        <tr><td>不是 htop 的那种布局</td><td class="c gander-col"><code>panels</code></td><td class="c no">—</td><td class="c yes">有</td><td class="c yes">有</td></tr>
+        <tr><td><code>--json</code> 批处理模式</td><td class="c gander-col yes">有</td><td class="c no">无</td><td class="c no">无</td><td class="c no">无</td></tr>
+      </tbody>
+    </table>
+  </div>
+
   <p class="sub">「—」表示不适用——htop 的按键和 htoprc 本来就是它自己的。</p>
   <p>日常使用里真正要紧的是关于选中进程的那一行。htop、btop 和 bottom 回答「现在在跑什么」的方式是把所有进程铺开,你关心的那个进程的细节要么在另一个界面,要么没有。gander 把检视面板放在表格旁边,选中一行,答案就在眼前,不用离开列表。</p>
-  <p>更长的对比,每个工具一页:<a href="vs-htop.html">gander vs htop</a>、<a href="vs-btop.html">gander vs btop</a>、<a href="vs-bottom.html">gander vs bottom</a>。平台相关:<a href="htop-for-macos.html">macOS 上</a>、<a href="htop-for-freebsd.html">FreeBSD 上</a>。</p>
+
+  <div class="guide-links">
+    <a class="guide-card" href="vs-htop.html">gander vs htop →<small>保留按键与 htoprc,增加同屏检视面板</small></a>
+    <a class="guide-card" href="vs-btop.html">gander vs btop →<small>进程查错优先 vs 仪表盘总览</small></a>
+    <a class="guide-card" href="vs-bottom.html">gander vs bottom →<small>htop 操作习惯与官方 FreeBSD 支持</small></a>
+    <a class="guide-card" href="htop-for-macos.html">macOS 上使用 →<small>原生 Mach/libproc 后端与 Homebrew 安装</small></a>
+    <a class="guide-card" href="htop-for-freebsd.html">FreeBSD 上使用 →<small>原生 sysctl/libkvm 后端与亲和性支持</small></a>
+    <a class="guide-card" href="json-process-list.html">JSON 进程列表 →<small>批处理字段说明与 jq 脚本示例</small></a>
+  </div>
 </div>
 </section>
 
 <section id="install">
 <div class="wrap">
-  <h2>安装</h2>
+  <div class="sec-head">
+    <h2>安装</h2>
+    <p class="sec-sub">提供 Homebrew、crates.io、签名 APT/DNF 源及静态预编译包。</p>
+  </div>
 
-  <h3>macOS(Homebrew)</h3>
-<pre><code>brew install pandasir/tap/gander</code></pre>
+  <div class="install-shell" data-install-shell>
+    <div class="tab-bar" role="tablist">
+      <button type="button" class="active" data-panel="brew">macOS (Homebrew)</button>
+      <button type="button" data-panel="cargo">Rust / Cargo</button>
+      <button type="button" data-panel="apt">Debian / Ubuntu</button>
+      <button type="button" data-panel="dnf">Fedora / RHEL</button>
+      <button type="button" data-panel="arch">Arch Linux</button>
+      <button type="button" data-panel="archives">预编译压缩包</button>
+      <button type="button" data-panel="source">从源码构建</button>
+    </div>
 
-  <h3>任何有 Rust 的平台</h3>
-<pre><code>cargo install gander-bin   <span class="c"># 安装后的命令是 `gander`</span></code></pre>
+    <div class="install-pane active" data-panel="brew">
+      <div class="install-pane-head">
+        <span>macOS (Homebrew)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-brew" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-brew">brew install pandasir/tap/gander</code></pre>
+    </div>
 
-  <h3>Arch Linux</h3>
-<pre><code>git clone https://github.com/pandasir/gander
-cd gander/packaging/aur &amp;&amp; makepkg -si</code></pre>
+    <div class="install-pane" data-panel="cargo">
+      <div class="install-pane-head">
+        <span>任何有 Rust 的平台(安装后的命令是 <code>gander</code>)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-cargo" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-cargo">cargo install gander-bin   <span class="c"># 安装后的命令是 `gander`</span></code></pre>
+    </div>
 
-  <h3>Debian、Ubuntu</h3>
-<pre><code>curl -fsSL https://pandasir.github.io/gander/gander.gpg \
+    <div class="install-pane" data-panel="apt">
+      <div class="install-pane-head">
+        <span>Debian、Ubuntu(GPG 签名 APT 仓库)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-apt" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-apt">curl -fsSL https://pandasir.github.io/gander/gander.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/gander.gpg
 echo "deb [signed-by=/usr/share/keyrings/gander.gpg] https://pandasir.github.io/gander stable main" \
   | sudo tee /etc/apt/sources.list.d/gander.list
 sudo apt update &amp;&amp; sudo apt install gander</code></pre>
+    </div>
 
-  <h3>Fedora、RHEL</h3>
-<pre><code>sudo rpm --import https://pandasir.github.io/gander/RPM-GPG-KEY-gander
+    <div class="install-pane" data-panel="dnf">
+      <div class="install-pane-head">
+        <span>Fedora、RHEL(GPG 签名 RPM 仓库)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-dnf" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-dnf">sudo rpm --import https://pandasir.github.io/gander/RPM-GPG-KEY-gander
 sudo curl -fsSL https://pandasir.github.io/gander/gander.repo \
   -o /etc/yum.repos.d/gander.repo
 sudo dnf install gander</code></pre>
+    </div>
 
-  <h3>预编译压缩包</h3>
-  <p>每个 Release 都附带 macOS(Apple Silicon 和 Intel)、Linux(x86_64 和 arm64,glibc 与静态 musl)以及 FreeBSD 的 <code>.tar.gz</code> 压缩包,旁边各有 <code>.sha256</code> 文件。见 <a href="https://github.com/pandasir/gander/releases">GitHub Releases</a>。</p>
+    <div class="install-pane" data-panel="arch">
+      <div class="install-pane-head">
+        <span>Arch Linux (PKGBUILD)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-arch" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-arch">git clone https://github.com/pandasir/gander
+cd gander/packaging/aur &amp;&amp; makepkg -si</code></pre>
+    </div>
 
-  <h3>从源码构建</h3>
-  <p>需要 Rust 1.89 或更新版本。</p>
-<pre><code>git clone https://github.com/pandasir/gander
+    <div class="install-pane" data-panel="archives">
+      <div class="install-pane-head"><span>预编译压缩包</span></div>
+      <p style="margin:0;color:var(--dim)">每个 Release 都附带 macOS(Apple Silicon 和 Intel)、Linux(x86_64 和 arm64,glibc 与静态 musl)以及 FreeBSD 的 <code>.tar.gz</code> 压缩包,旁边各有 <code>.sha256</code> 文件。见 <a href="https://github.com/pandasir/gander/releases">GitHub Releases</a>。</p>
+    </div>
+
+    <div class="install-pane" data-panel="source">
+      <div class="install-pane-head">
+        <span>从源码构建(需要 Rust 1.89 或更新版本)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-src" data-copied-label="已复制 ✓">复制</button>
+      </div>
+      <pre><code id="cmd-src">git clone https://github.com/pandasir/gander
 cd gander
 cargo install --locked --path crates/bin</code></pre>
+    </div>
+  </div>
 </div>
 </section>
 
 <section id="usage">
 <div class="wrap">
-  <h2>使用</h2>
+  <div class="sec-head">
+    <h2>使用与按键</h2>
+    <p class="sec-sub">既可交互运行,也可直接接入脚本管道。</p>
+  </div>
+
+  <div class="two-col">
+    <div>
 <pre><code>gander                                     <span class="c"># 交互式 TUI</span>
 gander --delay 500                         <span class="c"># 每 500 毫秒采样一次</span>
 gander -n 5 -d 1000                        <span class="c"># 输出 5 次文本采样</span>
@@ -265,52 +518,66 @@ gander --json --limit 10                   <span class="c"># 输出一次 JSON</
 gander --sort PERCENT_MEM --limit 20       <span class="c"># 按内存排序取前 20</span>
 gander -F "python|node"                    <span class="c"># 过滤命令行</span>
 gander --import-htoprc ~/.config/htop/htoprc --save</code></pre>
-  <p>过滤词是大小写不敏感的固定字符串,用 <code>|</code> 分隔;不是正则表达式。全部选项见 <code>gander --help</code>。</p>
+      <p style="color:var(--dim);font-size:14px">过滤词是大小写不敏感的固定字符串,用 <code>|</code> 分隔;不是正则表达式。全部选项见 <code>gander --help</code>。</p>
+    </div>
 
-  <h3>按键</h3>
-  <table>
-    <tbody>
-      <tr><td><code>F1</code> / <code>h</code> / <code>?</code></td><td>帮助</td></tr>
-      <tr><td><code>F2</code></td><td>设置</td></tr>
-      <tr><td><code>F3</code> / <code>/</code></td><td>搜索</td></tr>
-      <tr><td><code>F4</code> / <code>\</code></td><td>过滤</td></tr>
-      <tr><td><code>F5</code> / <code>t</code></td><td>树状视图</td></tr>
-      <tr><td><code>F6</code> / <code>&lt;</code> <code>&gt;</code></td><td>切换排序列</td></tr>
-      <tr><td><code>F9</code> / <code>k</code></td><td>发送信号</td></tr>
-      <tr><td><code>F10</code> / <code>q</code></td><td>退出</td></tr>
-      <tr><td><code>L</code></td><td>在 <code>panels</code> 和 <code>htop</code> 布局之间切换</td></tr>
-      <tr><td><code>I</code></td><td>切换当前选中表头 meter 的显示模式</td></tr>
-    </tbody>
-  </table>
+    <div class="keys-box">
+      <div class="keys-box-head">常用按键</div>
+      <div class="keys-list">
+        <div class="key-row"><div><kbd>F1</kbd> <kbd>h</kbd> <kbd>?</kbd></div><span>帮助</span></div>
+        <div class="key-row"><div><kbd>F2</kbd></div><span>设置</span></div>
+        <div class="key-row"><div><kbd>F3</kbd> <kbd>/</kbd></div><span>搜索</span></div>
+        <div class="key-row"><div><kbd>F4</kbd> <kbd>\</kbd></div><span>过滤</span></div>
+        <div class="key-row"><div><kbd>F5</kbd> <kbd>t</kbd></div><span>树状视图</span></div>
+        <div class="key-row"><div><kbd>F6</kbd> <kbd>&lt;</kbd> <kbd>&gt;</kbd></div><span>切换排序列</span></div>
+        <div class="key-row"><div><kbd>F9</kbd> <kbd>k</kbd></div><span>发送信号</span></div>
+        <div class="key-row"><div><kbd>F10</kbd> <kbd>q</kbd></div><span>退出</span></div>
+        <div class="key-row"><div><kbd>L</kbd></div><span>在 <code>panels</code> 与 <code>htop</code> 间切换</span></div>
+        <div class="key-row"><div><kbd>I</kbd></div><span>切换当前表头 meter 显示模式</span></div>
+      </div>
+    </div>
+  </div>
 </div>
 </section>
 
 <section id="faq">
 <div class="wrap">
-  <h2>常见问题</h2>
+  <div class="sec-head">
+    <h2>常见问题</h2>
+    <p class="sec-sub">关于兼容性、平台后端与许可证的直接说明。</p>
+  </div>
 
-  <h3>gander 能替代 htop 吗?</h3>
-  <p>能,也不能。它读的是同一份 <code>/proc</code> 数据,按键也照 htop 摆,你现在的工作方式不用改;<code>--import-htoprc</code> 能把你的 htop 设置直接搬过来。但默认布局刻意不是 htop 那种,因为「全宽表格 + 第二个界面看细节」并不是读进程列表的唯一方式。</p>
-
-  <h3>gander 支持 Windows 吗?</h3>
-  <p>不支持。三个后端分别是 <code>/proc</code>(Linux)、<code>sysctl</code>/Mach/libproc(macOS)和 <code>sysctl</code>/<code>libkvm</code>(FreeBSD)。没有 Windows 后端;依赖 Linux 内核接口的列(PSS、PSI、zram、延迟统计、容器)也只在 Linux 上有。</p>
-
-  <h3>crates.io 上的包为什么叫 <code>gander-bin</code>?</h3>
-  <p>因为 crates.io 上的 <code>gander</code> 是一个无关的、早已 yank 的包。装完命令仍然是 <code>gander</code>。</p>
-
-  <h3>为什么不用 ncurses?</h3>
-  <p>渲染用的是 <a href="https://ratatui.rs">ratatui</a> 和 <a href="https://github.com/crossterm-rs/crossterm">crossterm</a>,编译前不需要装 ncurses 开发头文件。</p>
-
-  <h3>能用在脚本里吗?</h3>
-  <p>能。<code>gander --json</code>、<code>-n</code>、<code>--sort</code>、<code>--filter</code> 和 <code>--limit</code> 不启动 TUI,直接输出每个进程一行。字段说明和 jq 示例在 <a href="json-process-list.html">JSON 进程列表页</a>。</p>
-
-  <h3>gander 用什么许可证?</h3>
-  <p>GPL-2.0-or-later。gander 的行为、按键绑定和列语义取自 htop;请保持许可证兼容并注明出处。</p>
+  <div class="faq-list">
+    <details open>
+      <summary>gander 能替代 htop 吗?</summary>
+      <p>能,也不能。它读的是同一份 <code>/proc</code> 数据,按键也照 htop 摆,你现在的工作方式不用改;<code>--import-htoprc</code> 能把你的 htop 设置直接搬过来。但默认布局刻意不是 htop 那种,因为「全宽表格 + 第二个界面看细节」并不是读进程列表的唯一方式。</p>
+    </details>
+    <details>
+      <summary>gander 支持 Windows 吗?</summary>
+      <p>不支持。三个后端分别是 <code>/proc</code>(Linux)、<code>sysctl</code>/Mach/libproc(macOS)和 <code>sysctl</code>/<code>libkvm</code>(FreeBSD)。没有 Windows 后端;依赖 Linux 内核接口的列(PSS、PSI、zram、延迟统计、容器)也只在 Linux 上有。</p>
+    </details>
+    <details>
+      <summary>crates.io 上的包为什么叫 <code>gander-bin</code>?</summary>
+      <p>因为 crates.io 上的 <code>gander</code> 是一个无关的、早已 yank 的包。装完命令仍然是 <code>gander</code>。</p>
+    </details>
+    <details>
+      <summary>为什么不用 ncurses?</summary>
+      <p>渲染用的是 <a href="https://ratatui.rs">ratatui</a> 和 <a href="https://github.com/crossterm-rs/crossterm">crossterm</a>,编译前不需要装 ncurses 开发头文件。</p>
+    </details>
+    <details>
+      <summary>能用在脚本里吗?</summary>
+      <p>能。<code>gander --json</code>、<code>-n</code>、<code>--sort</code>、<code>--filter</code> 和 <code>--limit</code> 不启动 TUI,直接输出每个进程一行。字段说明和 jq 示例在 <a href="json-process-list.html">JSON 进程列表页</a>。</p>
+    </details>
+    <details>
+      <summary>gander 用什么许可证?</summary>
+      <p>GPL-2.0-or-later。gander 的行为、按键绑定和列语义取自 htop;请保持许可证兼容并注明出处。</p>
+    </details>
+  </div>
 </div>
 </section>
 
 <footer>
-<div class="wrap">
+<div class="wrap foot-row">
   <p><a href="https://github.com/pandasir/gander">github.com/pandasir/gander</a> ·
      <a href="https://github.com/pandasir/gander/releases">Release</a> ·
      <a href="https://github.com/pandasir/gander/blob/main/docs/KEYS.md">按键表</a> ·

@@ -58,6 +58,7 @@
 }
 </script>
 <script src="../analytics.js" defer></script>
+<script src="../site.js" defer></script>
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
@@ -99,66 +100,221 @@
 </head>
 <body>
 
+<nav class="topbar" aria-label="기본 내비게이션">
+  <div class="topbar-inner">
+    <a class="brand" href="index.html">
+      <span class="brand-cursor" aria-hidden="true"></span>gander<span class="brand-ver">0.6.7</span>
+    </a>
+    <div class="nav-links">
+      <a href="#what">기능</a>
+      <a href="#layouts">보기</a>
+      <a href="#compare">비교</a>
+      <a href="vs-htop.html">vs htop</a>
+      <a href="json-process-list.html">--json</a>
+      <a href="#install">설치</a>
+    </div>
+    <div class="nav-right">
+      <button type="button" class="theme-btn" data-theme-toggle data-label-light="Paper" data-label-dark="Terminal" aria-label="테마 전환">
+        <span class="theme-dot" aria-hidden="true"></span>
+        <span data-theme-label>Paper</span>
+      </button>
+      <a class="nav-btn" href="https://github.com/pandasir/gander">GitHub</a>
+    </div>
+  </div>
+</nav>
+
 <div class="wrap">
-<header>
+<header class="hero">
   <nav class="lang" aria-label="언어">
     <a lang="en" hreflang="en" href="../">English</a>
     <a lang="zh-CN" hreflang="zh-CN" href="../zh-CN/">简体中文</a>
     <a lang="ja" hreflang="ja" href="../ja/">日本語</a>
     <span aria-current="true">한국어</span>
   </nav>
-  <h1>gander<span class="ver">0.6.7</span></h1>
-  <p class="lede">Rust로 작성된 Linux·macOS·FreeBSD용 크로스플랫폼 대화형 프로세스 뷰어입니다.</p>
-  <p class="sub">htop이 읽는 것과 같은 프로세스 데이터를 읽고 htop의 키 바인딩을 그대로 쓰며, 선택한 프로세스의 세부 정보를 목록 옆에 둡니다. htop은 이를 별도 화면에 내보냅니다.</p>
-  <div class="cta">
-    <a class="btn primary" href="https://github.com/pandasir/gander/releases">다운로드</a>
-    <a class="btn" href="https://github.com/pandasir/gander">GitHub에서 소스 보기</a>
-    <a class="btn" href="#install">설치</a>
+
+  <div class="hero-kicker">
+    <span>RUST 1.89+</span><span class="sep">/</span>
+    <span>LINUX · MACOS · FREEBSD</span><span class="sep">/</span>
+    <span>NO NCURSES</span><span class="sep">/</span>
+    <span>GPL-2.0</span>
   </div>
+
+  <div class="hero-grid">
+    <div>
+      <h1>gander<span class="ver">0.6.7</span></h1>
+      <p class="lede">Rust로 작성된 Linux·macOS·FreeBSD용 크로스플랫폼 대화형 프로세스 뷰어입니다.</p>
+      <p class="sub">htop이 읽는 것과 같은 프로세스 데이터를 읽고 htop의 키 바인딩을 그대로 쓰며, 선택한 프로세스의 세부 정보를 목록 옆에 둡니다. htop은 이를 별도 화면에 내보냅니다.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/pandasir/gander/releases">다운로드</a>
+        <a class="btn" href="https://github.com/pandasir/gander">GitHub에서 소스 보기</a>
+        <a class="btn" href="#install">설치</a>
+      </div>
+    </div>
+
+    <div class="hero-install-box">
+      <div class="install-tabs-mini" data-hero-tabs="heroCmd">
+        <button type="button" class="active" data-cmd="brew install pandasir/tap/gander">brew</button>
+        <button type="button" data-cmd="cargo install gander-bin">cargo</button>
+        <button type="button" data-cmd="sudo apt install gander">apt</button>
+        <button type="button" data-cmd="sudo dnf install gander">dnf</button>
+      </div>
+      <div class="install-cmd-row">
+        <code><span class="prompt">$</span><span id="heroCmd">brew install pandasir/tap/gander</span></code>
+        <button type="button" class="copy-btn" data-copy-target="heroCmd" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <div class="hero-install-foot">
+        <span>서명된 저장소 및 정적 바이너리 제공</span>
+        <a href="#install">전체 플랫폼 →</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="workbench" id="workbench">
+    <div class="wb-bar">
+      <div class="wb-title">
+        <span class="wb-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span>gander — panels 대화형 미리보기</span>
+      </div>
+      <div class="wb-hint">행을 클릭하거나 <kbd>↑</kbd> <kbd>↓</kbd> <kbd>t</kbd> <kbd>L</kbd> <kbd>/</kbd> 키를 눌러 보세요</div>
+      <div class="wb-mode-switch">
+        <button type="button" class="active" id="modeInteractive">대화형</button>
+        <button type="button" id="modeVideo">데모 영상</button>
+      </div>
+    </div>
+
+    <div id="tuiContainer" class="tui-screen">
+      <div class="tui-filter-bar" id="filterBar">
+        <span style="color:#d4e157">FILTER:</span>
+        <input type="text" id="filterInput" placeholder="예: rust|node|chrome" autocomplete="off" aria-label="시뮬레이션 프로세스 필터">
+        <span id="filterCount" style="color:#9c8a7b;font-size:11px"></span>
+        <button type="button" class="fkey" id="clearFilterBtn">Esc 지우기</button>
+      </div>
+
+      <div class="tui-htop-header" id="htopHeader">
+        <div>
+          <div class="meter-lbl"><span>Avg CPU</span><b>35.5%</b></div>
+          <div class="bar-track" style="margin-bottom:6px"><div class="bar-seg-a" style="width:24%"></div><div class="bar-seg-b" style="width:12%"></div></div>
+          <div class="meter-lbl"><span>Mem</span><b>6.2G / 8.0G</b></div>
+          <div class="bar-track"><div class="bar-seg-d" style="width:52%"></div><div class="bar-seg-c" style="width:24%"></div></div>
+        </div>
+        <div class="sys-kv">
+          <span>Tasks</span><strong>418 procs, 3 running, 2091 thr</strong>
+          <span>Load</span><strong>2.82 3.34 3.30</strong>
+          <span>Uptime</span><strong>4d 3h 18m</strong>
+        </div>
+      </div>
+
+      <div class="tui-body" id="tuiBody">
+        <aside class="tui-left" aria-label="시스템 미터">
+          <div>
+            <div class="meter-lbl"><span>CPU</span><b>35.5%</b></div>
+            <div class="bar-track"><div class="bar-seg-a" style="width:26%"></div><div class="bar-seg-b" style="width:10%"></div></div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>8 cores</span><span></span></div>
+            <div class="core-grid">
+              <div class="core-col"><i style="height:68%"></i></div>
+              <div class="core-col"><i style="height:42%"></i></div>
+              <div class="core-col"><i style="height:82%;background:#fb7185"></i></div>
+              <div class="core-col"><i style="height:28%"></i></div>
+              <div class="core-col"><i style="height:54%"></i></div>
+              <div class="core-col"><i style="height:36%"></i></div>
+              <div class="core-col"><i style="height:48%"></i></div>
+              <div class="core-col"><i style="height:22%"></i></div>
+            </div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>MEM</span><b>6.2G/8.0G</b></div>
+            <div class="bar-track"><div class="bar-seg-d" style="width:55%"></div><div class="bar-seg-c" style="width:22%"></div></div>
+          </div>
+          <div>
+            <div class="meter-lbl"><span>SWP</span><b>3.7G/5.0G</b></div>
+            <div class="bar-track"><div class="bar-seg-a" style="width:74%"></div></div>
+          </div>
+          <div class="sys-kv">
+            <span>LOAD</span><strong>2.82 3.34</strong>
+            <span>UP</span><strong>4d 3h</strong>
+            <span>TASKS</span><strong>418</strong>
+            <span>RUN</span><strong>3</strong>
+            <span>THR</span><strong>2091</strong>
+          </div>
+        </aside>
+
+        <div class="tui-mid">
+          <div class="tui-thead">
+            <span>PID</span><span>USER</span><span>CPU%</span><span>MEM%</span><span>TIME+</span><span>COMMAND</span>
+          </div>
+          <div class="tui-rows" id="tuiRows"></div>
+        </div>
+
+        <aside class="tui-right" id="tuiInspector" aria-label="프로세스 상세 정보 패널"></aside>
+      </div>
+
+      <pre class="tui-json-view" id="tuiJson"></pre>
+
+      <div class="tui-foot">
+        <div class="fkey-group">
+          <button type="button" class="fkey active" id="btnPanels"><b>L</b>panels</button>
+          <button type="button" class="fkey" id="btnHtop"><b>L</b>htop</button>
+          <button type="button" class="fkey" id="btnTree"><b>t</b>tree</button>
+          <button type="button" class="fkey" id="btnFilter"><b>/</b>filter</button>
+          <button type="button" class="fkey" id="btnJson"><b>--json</b>batch</button>
+        </div>
+        <span class="tui-status" id="tuiStatus">layout: panels · 오른쪽 상세 패널 고정</span>
+      </div>
+    </div>
+
+    <div id="videoContainer" class="tui-video-view">
+      <video controls muted loop playsinline width="1200" height="570" poster="../screenshot-panels.png">
+        <source src="../demo.webm" type="video/webm">
+        <source src="../demo.mp4" type="video/mp4">
+      </video>
+    </div>
+  </div>
+  <p class="wb-caption">gander의 10초: 필터로 목록을 좁히고, 상세 정보 패널이 커서를 따라 내려가고, <code>t</code>로 트리로 접고, <code>L</code>로 전체 너비 htop 배치로 전환합니다.</p>
 </header>
-
-<figure>
-  <video controls muted loop playsinline autoplay width="1200" height="570" poster="../screenshot-panels.png">
-    <source src="../demo.webm" type="video/webm">
-    <source src="../demo.mp4" type="video/mp4">
-  </video>
-  <figcaption>gander의 10초: 필터로 목록을 좁히고, 상세 정보 패널이 커서를 따라 내려가고, <code>t</code>로 트리로 접고, <code>L</code>로 전체 너비 htop 배치로 전환합니다.</figcaption>
-</figure>
-
-<figure>
-  <img src="../screenshot-panels.png" width="1600" height="760"
-       alt="panels 레이아웃의 gander: 왼쪽에 시스템 정보 열, 가운데에 프로세스 표, 오른쪽에 선택한 프로세스의 명령줄, 상태, 메모리, 실행 시간을 보여 주는 실시간 상세 정보 패널.">
-  <figcaption>gander가 기본으로 여는 <code>panels</code> 레이아웃입니다. 클래식한 전체 너비 htop 배치는 <code>L</code>을 누르세요.</figcaption>
-</figure>
 </div>
 
 <section id="what">
 <div class="wrap">
-  <h2>gander가 하는 일</h2>
+  <div class="sec-head">
+    <h2>gander가 하는 일</h2>
+    <p class="sec-sub">익숙한 htop 키 조작 그대로, 상세 정보 패널을 옆에.</p>
+  </div>
   <p>gander는 시스템에서 무엇이 실행 중인지, 비용이 얼마인지 보여 줍니다. Linux, macOS, FreeBSD에서 실행되며 대부분의 htop 키 바인딩을 그대로 쓰므로, 손에 익은 키가 그대로 동작합니다.</p>
 
-  <div class="grid">
-    <div class="card">
+  <div class="bento">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">01 / INSPECTOR</span>
       <h3>상세 정보 패널은 커서를 따라갑니다</h3>
       <p>행을 선택하면 오른쪽 패널이 채워집니다. 명령줄, 상태, 메모리, 실행 시간, 사용자, 스레드.</p>
     </div>
-    <div class="card">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">02 / OFF-THREAD SAMPLING</span>
       <h3>샘플링은 렌더링 경로 밖에서</h3>
       <p>백그라운드 스레드가 샘플링하고 렌더러는 스냅샷을 읽습니다. 시스템이 바쁠 때 — 바로 그때 표를 들여다보고 있을 때 — 표가 버벅이지 않습니다.</p>
     </div>
-    <div class="card">
-      <h3>htop 설정도 그대로 가져옵니다</h3>
-      <p><code>--import-htoprc</code>는 기존 <code>htoprc</code>를 읽고, <code>--save</code>는 이를 gander 고유의 TOML로 기록합니다. 다듬어 둔 열 구성과 정렬 순서는 전환 후에도 살아남습니다.</p>
-    </div>
-    <div class="card">
+    <div class="bento-cell span-8">
+      <span class="bento-tag">03 / BATCH MODE</span>
       <h3>TUI 없이 스크립트에서</h3>
       <p><code>--json</code>, <code>-n</code>, <code>--sort</code>, <code>--filter</code>, <code>--limit</code>은 프로세스 행을 출력하고 종료합니다. curses 화면을 긁어 파싱할 필요가 없습니다. 필드와 jq 예제는 <a href="json-process-list.html">배치 모드 페이지</a>에 있습니다.</p>
+      <pre class="mini-code"><span class="dim">$</span> gander --json --sort PERCENT_MEM --limit 3 | jq '.processes[] | {pid, comm, mem_pct}'
+<span class="hi">{ "pid": 9813, "comm": "rust-analyzer", "mem_pct": 6.4 }</span></pre>
     </div>
-    <div class="card">
+    <div class="bento-cell span-4">
+      <span class="bento-tag">04 / MIGRATION</span>
+      <h3>htop 설정도 그대로 가져옵니다</h3>
+      <p><code>--import-htoprc</code>는 기존 <code>htoprc</code>를 읽고, <code>--save</code>는 이를 gander 고유의 TOML로 기록합니다. 다듬어 둔 열 구성과 정렬 순서는 전환 후에도 살아남습니다.</p>
+      <pre class="mini-code"><span class="dim">$</span> gander --import-htoprc \
+  ~/.config/htop/htoprc --save</pre>
+    </div>
+    <div class="bento-cell span-6">
+      <span class="bento-tag">05 / LINUX TELEMETRY</span>
       <h3>Linux에서는 볼 수 있는 데이터가 더 많습니다</h3>
       <p>PSS/EPSS, PSI, zram/zswap, GPU, 지연 통계, 컨테이너 식별 정보를 선택적 열이나 헤더 미터로 추가할 수 있습니다. <code>/proc</code>과 <code>/sys</code>에서 읽습니다.</p>
     </div>
-    <div class="card">
+    <div class="bento-cell span-6">
+      <span class="bento-tag">06 / ZERO NCURSES</span>
       <h3>ncurses 설치가 필요 없습니다</h3>
       <p>ratatui와 crossterm으로 렌더링합니다. 빌드 전에 설치할 개발 헤더도, 링크할 터미널 라이브러리도 없습니다.</p>
     </div>
@@ -168,96 +324,193 @@
 
 <section id="layouts">
 <div class="wrap">
-  <h2>같은 시스템을 보는 세 가지 방법</h2>
-  <div class="shot3">
-    <div>
-      <a href="../screenshot-panels.png" target="_blank" rel="noopener" aria-label="panels 레이아웃을 전체 크기로 보기 (새 탭에서 열림)">
-        <img src="../screenshot-panels.png" width="1600" height="760" loading="lazy" alt="panels 레이아웃에서 프로세스를 선택하고 그 세부 정보가 오른쪽 상세 정보 패널에 표시된 모습.">
-        <span><code>panels</code> — 기본</span>
-        <span class="shot-action">전체 크기 이미지 보기 (새 탭)</span>
-      </a>
+  <div class="sec-head">
+    <h2>같은 시스템을 보는 세 가지 방법</h2>
+    <p class="sec-sub">실제 터미널 캡처. 이미지를 클릭하면 확대됩니다.</p>
+  </div>
+
+  <div class="shot-tabs" id="shotTabs">
+    <button type="button" class="shot-tab active" data-src="../screenshot-panels.png" data-cap="gander가 기본으로 여는 panels 레이아웃입니다. 클래식한 전체 너비 htop 배치는 L을 누르세요.">panels — 기본</button>
+    <button type="button" class="shot-tab" data-src="../screenshot-tree.png" data-cap="트리 보기(t): 프로세스가 부모 아래 중첩되어 있고 상세 정보 패널은 여전히 오른쪽에 고정되어 있습니다.">t — 프로세스 트리</button>
+    <button type="button" class="shot-tab" data-src="../screenshot-htop.png" data-cap="htop 레이아웃(L): 상단에 가로 미터가 가로지르고 전체 너비 프로세스 표가 있습니다.">L — htop 레이아웃</button>
+  </div>
+
+  <div class="shot-stage">
+    <img id="shotImg" src="../screenshot-panels.png" width="1600" height="760"
+         alt="panels 레이아웃의 gander: 왼쪽에 시스템 정보 열, 가운데에 프로세스 표, 오른쪽에 선택한 프로세스의 명령줄, 상태, 메모리, 실행 시간을 보여 주는 실시간 상세 정보 패널.">
+    <div class="shot-stage-bar">
+      <span id="shotCap">gander가 기본으로 여는 panels 레이아웃입니다. 클래식한 전체 너비 htop 배치는 L을 누르세요.</span>
+      <button type="button" class="copy-btn" id="openLightboxBtn">확대 ⤢</button>
     </div>
-    <div>
-      <a href="../screenshot-tree.png" target="_blank" rel="noopener" aria-label="프로세스 트리를 전체 크기로 보기 (새 탭에서 열림)">
-        <img src="../screenshot-tree.png" width="1600" height="760" loading="lazy" alt="트리 보기: 프로세스가 부모 아래 중첩되어 있고 상세 정보 패널은 여전히 오른쪽에 고정되어 있는 모습.">
-        <span><code>t</code> — 프로세스 트리</span>
-        <span class="shot-action">전체 크기 이미지 보기 (새 탭)</span>
-      </a>
-    </div>
-    <div>
-      <a href="../screenshot-htop.png" target="_blank" rel="noopener" aria-label="htop 레이아웃을 전체 크기로 보기 (새 탭에서 열림)">
-        <img src="../screenshot-htop.png" width="1600" height="760" loading="lazy" alt="htop 레이아웃: 상단에 가로 미터가 가로지르고 전체 너비 프로세스 표가 있는 모습.">
-        <span><code>L</code> — htop 레이아웃</span>
-        <span class="shot-action">전체 크기 이미지 보기 (새 탭)</span>
-      </a>
-    </div>
+  </div>
+
+  <div class="shot-strip">
+    <a class="shot-thumb active" href="../screenshot-panels.png" data-src="../screenshot-panels.png" data-cap="gander가 기본으로 여는 panels 레이아웃입니다. 클래식한 전체 너비 htop 배치는 L을 누르세요.">
+      <img src="../screenshot-panels.png" width="1600" height="760" loading="lazy" alt="panels 레이아웃에서 프로세스를 선택하고 그 세부 정보가 오른쪽 상세 정보 패널에 표시된 모습.">
+      <span><code>panels</code> — 기본</span>
+    </a>
+    <a class="shot-thumb" href="../screenshot-tree.png" data-src="../screenshot-tree.png" data-cap="트리 보기(t): 프로세스가 부모 아래 중첩되어 있고 상세 정보 패널은 여전히 오른쪽에 고정되어 있습니다.">
+      <img src="../screenshot-tree.png" width="1600" height="760" loading="lazy" alt="트리 보기: 프로세스가 부모 아래 중첩되어 있고 상세 정보 패널은 여전히 오른쪽에 고정되어 있는 모습.">
+      <span><code>t</code> — 프로세스 트리</span>
+    </a>
+    <a class="shot-thumb" href="../screenshot-htop.png" data-src="../screenshot-htop.png" data-cap="htop 레이아웃(L): 상단에 가로 미터가 가로지르고 전체 너비 프로세스 표가 있습니다.">
+      <img src="../screenshot-htop.png" width="1600" height="760" loading="lazy" alt="htop 레이아웃: 상단에 가로 미터가 가로지르고 전체 너비 프로세스 표가 있는 모습.">
+      <span><code>L</code> — htop 레이아웃</span>
+    </a>
   </div>
 </div>
 </section>
 
 <section id="compare">
 <div class="wrap">
-  <h2>다른 프로세스 뷰어와의 비교</h2>
-  <table>
-    <thead>
-      <tr><th></th><th class="c">gander</th><th class="c">htop</th><th class="c">btop</th><th class="c">bottom</th></tr>
-    </thead>
-    <tbody>
-      <tr><td>Linux / macOS / FreeBSD</td><td class="c yes">셋 모두 지원</td><td class="c yes">셋 모두 지원</td><td class="c yes">셋 모두, CI에서 빌드</td><td class="c">FreeBSD 비공식</td></tr>
-      <tr><td>htop 키 바인딩 계승</td><td class="c yes">예</td><td class="c no">—</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
-      <tr><td>기존 <code>htoprc</code> 가져오기</td><td class="c yes">예</td><td class="c no">—</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
-      <tr><td>선택한 프로세스와 세부 정보가 화면에 함께 표시</td><td class="c yes">예</td><td class="c no">아니요</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
-      <tr><td>htop이 아닌 레이아웃</td><td class="c"><code>panels</code></td><td class="c no">—</td><td class="c yes">예</td><td class="c yes">예</td></tr>
-      <tr><td><code>--json</code> 배치 모드</td><td class="c yes">예</td><td class="c no">아니요</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
-    </tbody>
-  </table>
+  <div class="sec-head">
+    <h2>다른 프로세스 뷰어와의 비교</h2>
+    <p class="sec-sub">htop, btop, bottom과 나란히 비교.</p>
+  </div>
+
+  <div class="vs-visual">
+    <div class="vs-card">
+      <span class="vs-badge">htop / btop / bottom</span>
+      <p style="margin:0;color:var(--dim);font-size:14px">전체 너비 표만 보이고, 선택한 프로세스의 세부 정보는 별도 화면에 있거나 아예 없습니다.</p>
+      <div class="wireframe wire-htop">
+        <div class="wbox">상단 가로 미터</div>
+        <div class="wbox">전체 너비 표 (세부 정보는 별도 화면)</div>
+      </div>
+    </div>
+    <div class="vs-card good">
+      <span class="vs-badge">gander · panels</span>
+      <p style="margin:0;color:var(--dim);font-size:14px">상세 정보 패널이 표 옆에 고정되어 커서를 옮길 때마다 즉시 갱신됩니다.</p>
+      <div class="wireframe wire-gander">
+        <div class="wbox">CPU<br>MEM<br>SWP</div>
+        <div class="wbox">프로세스 표<br>→ 선택 행</div>
+        <div class="wbox hi">실시간 패널<br>CMD · MEM · THR</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th></th><th class="c gander-col">gander</th><th class="c">htop</th><th class="c">btop</th><th class="c">bottom</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Linux / macOS / FreeBSD</td><td class="c gander-col yes">셋 모두 지원</td><td class="c yes">셋 모두 지원</td><td class="c yes">셋 모두, CI에서 빌드</td><td class="c">FreeBSD 비공식</td></tr>
+        <tr><td>htop 키 바인딩 계승</td><td class="c gander-col yes">예</td><td class="c no">—</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
+        <tr><td>기존 <code>htoprc</code> 가져오기</td><td class="c gander-col yes">예</td><td class="c no">—</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
+        <tr><td>선택한 프로세스와 세부 정보가 화면에 함께 표시</td><td class="c gander-col yes">예</td><td class="c no">아니요</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
+        <tr><td>htop이 아닌 레이아웃</td><td class="c gander-col"><code>panels</code></td><td class="c no">—</td><td class="c yes">예</td><td class="c yes">예</td></tr>
+        <tr><td><code>--json</code> 배치 모드</td><td class="c gander-col yes">예</td><td class="c no">아니요</td><td class="c no">아니요</td><td class="c no">아니요</td></tr>
+      </tbody>
+    </table>
+  </div>
+
   <p class="sub">대시(—)는 해당 사항 없음입니다. htop은 정의상 htop의 키 바인딩을 쓰고 htop의 설정을 읽습니다.</p>
   <p>매일 쓸 때 차이를 만드는 행은 선택한 프로세스에 관한 행입니다. htop, btop, bottom은 모두 모든 프로세스를 한꺼번에 펼쳐서 “지금 뭐가 돌고 있나”에 답하고, 궁금한 프로세스의 세부 정보는 별도 화면에 있거나 아예 없습니다. gander는 상세 정보 패널을 표 옆에 두므로, 행을 고르는 순간 목록을 떠나지 않고 답을 얻습니다.</p>
-  <p>도구별 긴 비교는 여기에 있습니다: <a href="vs-htop.html">gander vs htop</a>, <a href="vs-btop.html">gander vs btop</a>, <a href="vs-bottom.html">gander vs bottom</a>. 플랫폼별 참고 사항은 <a href="htop-for-macos.html">macOS 편</a>과 <a href="htop-for-freebsd.html">FreeBSD 편</a>을 보세요.</p>
+
+  <div class="guide-links">
+    <a class="guide-card" href="vs-htop.html">gander vs htop →<small>같은 키와 htoprc 가져오기, 실시간 패널 추가</small></a>
+    <a class="guide-card" href="vs-btop.html">gander vs btop →<small>프로세스 분석 중심 vs 대시보드 중심</small></a>
+    <a class="guide-card" href="vs-bottom.html">gander vs bottom →<small>htop 조작감 및 공식 FreeBSD 지원</small></a>
+    <a class="guide-card" href="htop-for-macos.html">macOS 편 →<small>네이티브 Mach/libproc 백엔드와 Homebrew</small></a>
+    <a class="guide-card" href="htop-for-freebsd.html">FreeBSD 편 →<small>네이티브 sysctl/libkvm 백엔드 안내</small></a>
+    <a class="guide-card" href="json-process-list.html">JSON 프로세스 목록 →<small>배치 모드 필드 명세와 jq 예제</small></a>
+  </div>
 </div>
 </section>
 
 <section id="install">
 <div class="wrap">
-  <h2>설치</h2>
+  <div class="sec-head">
+    <h2>설치</h2>
+    <p class="sec-sub">Homebrew, crates.io, 서명된 APT/DNF 저장소 및 미리 빌드된 압축 파일.</p>
+  </div>
 
-  <h3>macOS (Homebrew)</h3>
-<pre><code>brew install pandasir/tap/gander</code></pre>
+  <div class="install-shell" data-install-shell>
+    <div class="tab-bar" role="tablist">
+      <button type="button" class="active" data-panel="brew">macOS (Homebrew)</button>
+      <button type="button" data-panel="cargo">Rust / Cargo</button>
+      <button type="button" data-panel="apt">Debian / Ubuntu</button>
+      <button type="button" data-panel="dnf">Fedora / RHEL</button>
+      <button type="button" data-panel="arch">Arch Linux</button>
+      <button type="button" data-panel="archives">미리 빌드된 파일</button>
+      <button type="button" data-panel="source">소스에서 빌드</button>
+    </div>
 
-  <h3>Rust가 있는 모든 플랫폼</h3>
-<pre><code>cargo install gander-bin   <span class="c"># 설치되는 명령은 `gander`</span></code></pre>
+    <div class="install-pane active" data-panel="brew">
+      <div class="install-pane-head">
+        <span>macOS (Homebrew)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-brew" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-brew">brew install pandasir/tap/gander</code></pre>
+    </div>
 
-  <h3>Arch Linux</h3>
-<pre><code>git clone https://github.com/pandasir/gander
-cd gander/packaging/aur &amp;&amp; makepkg -si</code></pre>
+    <div class="install-pane" data-panel="cargo">
+      <div class="install-pane-head">
+        <span>Rust가 있는 모든 플랫폼</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-cargo" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-cargo">cargo install gander-bin   <span class="c"># 설치되는 명령은 `gander`</span></code></pre>
+    </div>
 
-  <h3>Debian, Ubuntu</h3>
-<pre><code>curl -fsSL https://pandasir.github.io/gander/gander.gpg \
+    <div class="install-pane" data-panel="apt">
+      <div class="install-pane-head">
+        <span>Debian, Ubuntu</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-apt" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-apt">curl -fsSL https://pandasir.github.io/gander/gander.gpg \
   | sudo gpg --dearmor -o /usr/share/keyrings/gander.gpg
 echo "deb [signed-by=/usr/share/keyrings/gander.gpg] https://pandasir.github.io/gander stable main" \
   | sudo tee /etc/apt/sources.list.d/gander.list
 sudo apt update &amp;&amp; sudo apt install gander</code></pre>
+    </div>
 
-  <h3>Fedora, RHEL</h3>
-<pre><code>sudo rpm --import https://pandasir.github.io/gander/RPM-GPG-KEY-gander
+    <div class="install-pane" data-panel="dnf">
+      <div class="install-pane-head">
+        <span>Fedora, RHEL</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-dnf" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-dnf">sudo rpm --import https://pandasir.github.io/gander/RPM-GPG-KEY-gander
 sudo curl -fsSL https://pandasir.github.io/gander/gander.repo \
   -o /etc/yum.repos.d/gander.repo
 sudo dnf install gander</code></pre>
+    </div>
 
-  <h3>미리 빌드된 압축 파일</h3>
-  <p>모든 Release에 macOS(Apple Silicon 및 Intel), Linux(x86_64 및 arm64, glibc와 정적 musl), FreeBSD용 <code>.tar.gz</code> 압축 파일이 포함되며, 각각 <code>.sha256</code> 파일이 함께 제공됩니다. <a href="https://github.com/pandasir/gander/releases">GitHub Release</a>를 참고하세요.</p>
+    <div class="install-pane" data-panel="arch">
+      <div class="install-pane-head">
+        <span>Arch Linux</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-arch" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-arch">git clone https://github.com/pandasir/gander
+cd gander/packaging/aur &amp;&amp; makepkg -si</code></pre>
+    </div>
 
-  <h3>소스에서 빌드</h3>
-  <p>Rust 1.89 이상이 필요합니다.</p>
-<pre><code>git clone https://github.com/pandasir/gander
+    <div class="install-pane" data-panel="archives">
+      <div class="install-pane-head"><span>미리 빌드된 압축 파일</span></div>
+      <p style="margin:0;color:var(--dim)">모든 Release에 macOS(Apple Silicon 및 Intel), Linux(x86_64 및 arm64, glibc와 정적 musl), FreeBSD용 <code>.tar.gz</code> 압축 파일이 포함되며, 각각 <code>.sha256</code> 파일이 함께 제공됩니다. <a href="https://github.com/pandasir/gander/releases">GitHub Release</a>를 참고하세요.</p>
+    </div>
+
+    <div class="install-pane" data-panel="source">
+      <div class="install-pane-head">
+        <span>소스에서 빌드 (Rust 1.89 이상)</span>
+        <button type="button" class="copy-btn" data-copy-target="cmd-src" data-copied-label="복사됨 ✓">복사</button>
+      </div>
+      <pre><code id="cmd-src">git clone https://github.com/pandasir/gander
 cd gander
 cargo install --locked --path crates/bin</code></pre>
+    </div>
+  </div>
 </div>
 </section>
 
 <section id="usage">
 <div class="wrap">
-  <h2>사용법</h2>
+  <div class="sec-head">
+    <h2>사용법 및 키</h2>
+    <p class="sec-sub">대화형 TUI와 스크립트용 CLI.</p>
+  </div>
+
+  <div class="two-col">
+    <div>
 <pre><code>gander                                     <span class="c"># 대화형 TUI</span>
 gander --delay 500                         <span class="c"># 500밀리초마다 샘플링</span>
 gander -n 5 -d 1000                        <span class="c"># 텍스트 샘플 5회 출력</span>
@@ -265,52 +518,66 @@ gander --json --limit 10                   <span class="c"># JSON 샘플 1회 �
 gander --sort PERCENT_MEM --limit 20       <span class="c"># 메모리 사용률 상위 20개</span>
 gander -F "python|node"                    <span class="c"># 명령줄로 필터링</span>
 gander --import-htoprc ~/.config/htop/htoprc --save</code></pre>
-  <p>필터 항목은 대소문자를 구분하지 않는 고정 문자열이며 <code>|</code>로 구분합니다. 정규 표현식이 아닙니다. 전체 옵션은 <code>gander --help</code>에서 확인할 수 있습니다.</p>
+      <p style="color:var(--dim);font-size:14px">필터 항목은 대소문자를 구분하지 않는 고정 문자열이며 <code>|</code>로 구분합니다. 정규 표현식이 아닙니다. 전체 옵션은 <code>gander --help</code>에서 확인할 수 있습니다.</p>
+    </div>
 
-  <h3>키</h3>
-  <table>
-    <tbody>
-      <tr><td><code>F1</code> / <code>h</code> / <code>?</code></td><td>도움말</td></tr>
-      <tr><td><code>F2</code></td><td>설정</td></tr>
-      <tr><td><code>F3</code> / <code>/</code></td><td>검색</td></tr>
-      <tr><td><code>F4</code> / <code>\</code></td><td>필터</td></tr>
-      <tr><td><code>F5</code> / <code>t</code></td><td>트리 보기</td></tr>
-      <tr><td><code>F6</code> / <code>&lt;</code> <code>&gt;</code></td><td>정렬 열 변경</td></tr>
-      <tr><td><code>F9</code> / <code>k</code></td><td>시그널 보내기</td></tr>
-      <tr><td><code>F10</code> / <code>q</code></td><td>종료</td></tr>
-      <tr><td><code>L</code></td><td><code>panels</code>와 <code>htop</code> 레이아웃 전환</td></tr>
-      <tr><td><code>I</code></td><td>선택한 헤더 미터의 표시 모드 전환</td></tr>
-    </tbody>
-  </table>
+    <div class="keys-box">
+      <div class="keys-box-head">키</div>
+      <div class="keys-list">
+        <div class="key-row"><div><kbd>F1</kbd> <kbd>h</kbd> <kbd>?</kbd></div><span>도움말</span></div>
+        <div class="key-row"><div><kbd>F2</kbd></div><span>설정</span></div>
+        <div class="key-row"><div><kbd>F3</kbd> <kbd>/</kbd></div><span>검색</span></div>
+        <div class="key-row"><div><kbd>F4</kbd> <kbd>\</kbd></div><span>필터</span></div>
+        <div class="key-row"><div><kbd>F5</kbd> <kbd>t</kbd></div><span>트리 보기</span></div>
+        <div class="key-row"><div><kbd>F6</kbd> <kbd>&lt;</kbd> <kbd>&gt;</kbd></div><span>정렬 열 변경</span></div>
+        <div class="key-row"><div><kbd>F9</kbd> <kbd>k</kbd></div><span>시그널 보내기</span></div>
+        <div class="key-row"><div><kbd>F10</kbd> <kbd>q</kbd></div><span>종료</span></div>
+        <div class="key-row"><div><kbd>L</kbd></div><span><code>panels</code> / <code>htop</code> 전환</span></div>
+        <div class="key-row"><div><kbd>I</kbd></div><span>헤더 미터 표시 모드 전환</span></div>
+      </div>
+    </div>
+  </div>
 </div>
 </section>
 
 <section id="faq">
 <div class="wrap">
-  <h2>자주 묻는 질문</h2>
+  <div class="sec-head">
+    <h2>자주 묻는 질문</h2>
+    <p class="sec-sub">호환성, 백엔드, 라이선스 안내.</p>
+  </div>
 
-  <h3>gander는 htop을 대신할 수 있나요?</h3>
-  <p>됩니다, 그리고 안 됩니다. 같은 <code>/proc</code> 데이터를 읽고 키도 htop 자리에 있으므로 지금 쓰는 방식이 그대로 통합니다. <code>--import-htoprc</code>로 htop 설정을 그대로 가져올 수도 있습니다. 다만 기본 레이아웃은 의도적으로 htop과 다릅니다. 전체 너비 표에 세부 정보는 별도 화면에 두는 방식이 프로세스 목록을 읽는 유일한 방법은 아니기 때문입니다.</p>
-
-  <h3>Windows에서 되나요?</h3>
-  <p>안 됩니다. 백엔드는 <code>/proc</code>(Linux), <code>sysctl</code>/Mach/libproc(macOS), <code>sysctl</code>/<code>libkvm</code>(FreeBSD) 세 가지이고 Windows용은 없습니다. Linux 커널 인터페이스에 기대는 열(PSS, PSI, zram, 지연 통계, 컨테이너)도 Linux 전용입니다.</p>
-
-  <h3>crates.io 패키지 이름이 <code>gander-bin</code>인 이유는?</h3>
-  <p>crates.io의 <code>gander</code>는 무관한, 오래전에 yank된 크레이트이기 때문입니다. 설치되는 명령 이름은 그대로 <code>gander</code>입니다.</p>
-
-  <h3>ncurses를 쓰지 않는 이유는?</h3>
-  <p>렌더링은 <a href="https://ratatui.rs">ratatui</a>와 <a href="https://github.com/crossterm-rs/crossterm">crossterm</a>으로 하므로, 빌드 전에 ncurses 개발 헤더를 설치할 필요가 없습니다.</p>
-
-  <h3>스크립트에서 쓸 수 있나요?</h3>
-  <p>됩니다. <code>gander --json</code>, <code>-n</code>, <code>--sort</code>, <code>--filter</code>, <code>--limit</code>은 TUI를 띄우지 않고 프로세스마다 한 줄을 출력합니다. 필드 레퍼런스와 jq 예제는 <a href="json-process-list.html">JSON 프로세스 목록 페이지</a>에 있습니다.</p>
-
-  <h3>gander의 라이선스는 무엇인가요?</h3>
-  <p>GPL-2.0-or-later입니다. gander의 동작, 키 바인딩, 열의 의미는 htop에서 가져왔으므로 라이선스 호환성을 유지하고 출처를 명시해 주세요.</p>
+  <div class="faq-list">
+    <details open>
+      <summary>gander는 htop을 대신할 수 있나요?</summary>
+      <p>됩니다, 그리고 안 됩니다. 같은 <code>/proc</code> 데이터를 읽고 키도 htop 자리에 있으므로 지금 쓰는 방식이 그대로 통합니다. <code>--import-htoprc</code>로 htop 설정을 그대로 가져올 수도 있습니다. 다만 기본 레이아웃은 의도적으로 htop과 다릅니다. 전체 너비 표에 세부 정보는 별도 화면에 두는 방식이 프로세스 목록을 읽는 유일한 방법은 아니기 때문입니다.</p>
+    </details>
+    <details>
+      <summary>Windows에서 되나요?</summary>
+      <p>안 됩니다. 백엔드는 <code>/proc</code>(Linux), <code>sysctl</code>/Mach/libproc(macOS), <code>sysctl</code>/<code>libkvm</code>(FreeBSD) 세 가지이고 Windows용은 없습니다. Linux 커널 인터페이스에 기대는 열(PSS, PSI, zram, 지연 통계, 컨테이너)도 Linux 전용입니다.</p>
+    </details>
+    <details>
+      <summary>crates.io 패키지 이름이 <code>gander-bin</code>인 이유는?</summary>
+      <p>crates.io의 <code>gander</code>는 무관한, 오래전에 yank된 크레이트이기 때문입니다. 설치되는 명령 이름은 그대로 <code>gander</code>입니다.</p>
+    </details>
+    <details>
+      <summary>ncurses를 쓰지 않는 이유는?</summary>
+      <p>렌더링은 <a href="https://ratatui.rs">ratatui</a>와 <a href="https://github.com/crossterm-rs/crossterm">crossterm</a>으로 하므로, 빌드 전에 ncurses 개발 헤더를 설치할 필요가 없습니다.</p>
+    </details>
+    <details>
+      <summary>스크립트에서 쓸 수 있나요?</summary>
+      <p>됩니다. <code>gander --json</code>, <code>-n</code>, <code>--sort</code>, <code>--filter</code>, <code>--limit</code>은 TUI를 띄우지 않고 프로세스마다 한 줄을 출력합니다. 필드 레퍼런스와 jq 예제는 <a href="json-process-list.html">JSON 프로세스 목록 페이지</a>에 있습니다.</p>
+    </details>
+    <details>
+      <summary>gander의 라이선스는 무엇인가요?</summary>
+      <p>GPL-2.0-or-later입니다. gander의 동작, 키 바인딩, 열의 의미는 htop에서 가져왔으므로 라이선스 호환성을 유지하고 출처를 명시해 주세요.</p>
+    </details>
+  </div>
 </div>
 </section>
 
 <footer>
-<div class="wrap">
+<div class="wrap foot-row">
   <p><a href="https://github.com/pandasir/gander">github.com/pandasir/gander</a> ·
      <a href="https://github.com/pandasir/gander/releases">Release</a> ·
      <a href="https://github.com/pandasir/gander/blob/main/docs/KEYS.md">키 맵</a> ·

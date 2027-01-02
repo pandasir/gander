@@ -9,83 +9,85 @@
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { width: 1280px; height: 640px; overflow: hidden; }
   body {
-    background: #0b0e14;
+    background: #141110;
     font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
     -webkit-font-smoothing: antialiased;
-    color: #dfe4ee;
+    color: #ebe5de;
     position: relative;
+    background-image: radial-gradient(rgba(235, 229, 222, 0.05) 1px, transparent 0);
+    background-size: 24px 24px;
   }
 
-  /* The screenshot sits behind everything, scaled so its text stays legible at
-     thumbnail size, and is faded out to the left by a scrim so the wordmark has
-     a clean field to sit on. */
   .shot {
     position: absolute;
     top: 40px; left: 556px;
     width: 1000px;
-    border-radius: 10px 0 0 10px;
-    border: 1px solid #2b3340;
+    border-radius: 6px 0 0 6px;
+    border: 1px solid #4b4038;
     border-right: 0;
     overflow: hidden;
-    box-shadow: 0 24px 70px rgba(0,0,0,.65);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.7);
   }
   .shot img { display: block; width: 100%; }
 
   .scrim {
     position: absolute; inset: 0;
     background: linear-gradient(90deg,
-      #0b0e14 0%, #0b0e14 34%,
-      rgba(11,14,20,.97) 44%,
-      rgba(11,14,20,.78) 54%,
-      rgba(11,14,20,.34) 64%,
-      rgba(11,14,20,0) 76%);
+      #141110 0%, #141110 38%,
+      rgba(20, 17, 16, 0.82) 44%,
+      rgba(20, 17, 16, 0.22) 49%,
+      rgba(20, 17, 16, 0) 54%);
   }
 
-  /* A faint teal wash from the top-left corner, matching the site's accent. */
+  /* Subtle warm chartreuse accent wash matching the redesigned site. */
   .glow {
     position: absolute; inset: 0;
-    background: radial-gradient(760px 460px at 8% -10%, rgba(110,231,183,.13), transparent 70%);
+    background: radial-gradient(760px 460px at 8% -10%, rgba(212, 225, 87, 0.13), transparent 70%);
   }
 
-  .accent { position: absolute; top: 0; left: 0; right: 0; height: 5px;
-            background: linear-gradient(90deg, #6ee7b7, #2dd4bf 42%, rgba(45,212,191,0) 78%); }
+  .accent {
+    position: absolute; top: 0; left: 0; right: 0; height: 5px;
+    background: linear-gradient(90deg, #d4e157, #c6d646 42%, rgba(212, 225, 87, 0) 78%);
+  }
 
-  .content { position: absolute; left: 76px; top: 150px; }
+  .content { position: absolute; left: 76px; top: 148px; }
 
   .name {
-    font-size: 104px; font-weight: 700; letter-spacing: -3px;
-    line-height: 1; color: #f2f5fa;
+    font-family: ui-monospace, "JetBrains Mono", "SF Mono", Menlo, monospace;
+    font-size: 96px; font-weight: 700; letter-spacing: -3px;
+    line-height: 1; color: #f4efe8;
+    display: flex; align-items: center; gap: 18px;
   }
-  .name .mark {
-    display: inline-block; width: 13px; height: 13px; border-radius: 50%;
-    background: #6ee7b7; margin-left: 14px; vertical-align: 46px;
+  .name .cursor {
+    display: inline-block; width: 16px; height: 78px;
+    background: #d4e157;
   }
 
-  .rule { width: 76px; height: 3px; background: #6ee7b7; margin: 30px 0 26px; }
+  .rule { width: 76px; height: 3px; background: #d4e157; margin: 28px 0 24px; }
 
   .tag {
-    font-size: 30px; line-height: 1.42; font-weight: 400;
-    color: #c2cad8; letter-spacing: -.2px;
+    font-size: 29px; line-height: 1.42; font-weight: 400;
+    color: #b5a99d; letter-spacing: -0.2px;
   }
-  .tag b { color: #eef2f8; font-weight: 600; }
+  .tag b { color: #f4efe8; font-weight: 600; }
 
-  .chips { margin-top: 34px; display: flex; gap: 11px; }
+  .chips { margin-top: 34px; display: flex; gap: 10px; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
   .chip {
-    font-size: 19px; font-weight: 500; color: #9fb3ad;
-    border: 1px solid #2b3a3a; background: rgba(110,231,183,.07);
-    padding: 8px 15px; border-radius: 7px; letter-spacing: .2px;
+    font-size: 18px; font-weight: 500; color: #c4b8ac;
+    border: 1px solid #453a33; background: #1f1a17;
+    padding: 7px 14px; border-radius: 4px; letter-spacing: 0.2px;
   }
-  .rust { color: #6ee7b7; border-color: #35474a; background: rgba(110,231,183,.1); }
+  .rust { color: #171808; border-color: #d4e157; background: #d4e157; font-weight: 700; }
 </style>
 </head>
 <body>
-  <div class="scrim"></div>
   <div class="shot"><img src="assets/screenshot-panels.png" alt=""></div>
+  <div class="scrim"></div>
   <div class="glow"></div>
   <div class="accent"></div>
 
   <div class="content">
-    <div class="name">gander<span class="mark"></span></div>
+    <div class="name"><span class="cursor"></span>gander</div>
     <div class="rule"></div>
     <div class="tag">
       An interactive <b>process viewer</b><br>
